@@ -1,0 +1,733 @@
+
+# =====================================================================
+# UAV PERFORMANCE EVALUATION: DDPG vs IDDPG vs PPO vs SAC
+#
+# INPUT:
+#   uav_metrics_all_agentsghq2qqqqqqqq.csv
+#
+# OUTPUT:
+#   1. Seven smoothed convergence plots (PNG, EPS, PDF)
+#   2. Seven mean-performance bar charts with 95% HAC confidence intervals
+#   3. Descriptive statistical results (CSV)
+#   4. Pairwise statistical comparisons with Holm correction (CSV)
+#
+# STATISTICAL METHOD:
+#   Newey-West heteroskedasticity and autocorrelation-consistent
+#   (HAC) standard errors and 95% confidence intervals.
+#
+# =====================================================================
+
+from pathlib import Path
+import warnings
+import itertools
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from scipy.stats import norm
+from statsmodels.stats.multitest import multipletests
+import statsmodels.api as sm
+
+warnings.filterwarnings("ignore")
+
+# =====================================================================
+# 1. GOOGLE DRIVE AND PATH CONFIGURATION
+# =====================================================================
+
+from google.colab import drive
+drive.mount('/content/drive')
+
+BASE_DIR = Path("/content/drive/MyDrive/UAV")
+
+FILE_PATH = BASE_DIR / "uav_metrics_all_agentssdq2qqqqq.csv"
+
+OUTPUT_DIR = BASE_DIR / "UAV_Performance_Statistical_Analysis7"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# =====================================================================
+# 2. PLOT CONFIGURATION
+# =====================================================================
+
+SMOOTHING_WINDOW = 15       # Adjust to 10, 15, 20, etc.
+DPI = 600
+
+plt.rcParams.update({
+    "font.family": "Times New Roman",
+    "font.size": 19,
+    "axes.labelsize": 21,
+    "xtick.labelsize": 17,
+    "ytick.labelsize": 17,
+    "legend.fontsize": 16,
+    "axes.linewidth": 1.4,
+    "lines.linewidth": 2.4,
+    "savefig.dpi": DPI,
+    "figure.dpi": 150,
+    "mathtext.fontset": "stix",
+    "axes.unicode_minus": False,
+    "ps.fonttype": 42,
+    "pdf.fonttype": 42
+})
+
+# Consistent model naming and column prefixes
+MODELS = {
+    "DDPG": "DDPG",
+    "IDDPG": "IDDPG",
+    "PPO": "PPO",
+    "SAC": "SAC"
+}
+
+# Consistent model markers
+MARKERS = {
+    "DDPG": "o",
+    "IDDPG": "s",
+    "PPO": "^",
+    "SAC": "D"
+}
+
+# =====================================================================
+# 3. PERFORMANCE METRICS
+# =====================================================================
+
+METRICS = {
+    "HSR": {
+        "name": "Handover Success Rate",
+        "ylabel": "Handover Success Rate",
+        "column": "HSR"
+    },
+
+    "BDR": {
+        "name": "Bearer Drop Rate",
+        "ylabel": "Bearer Drop Rate",
+        "column": "BDR"
+    },
+
+    "SNR": {
+        "name": "Signal-to-Noise Ratio",
+        "ylabel": "SNR (dB)",
+        "column": "SNR"
+    },
+
+    "DR": {
+        "name": "Data Rate",
+        "ylabel": "Data Rate (Mbps)",
+        "column": "DR"
+    },
+
+    "Latency": {
+        "name": "Latency",
+        "ylabel": "Latency (ms)",
+        "column": "Latency"
+    },
+
+    "Energy": {
+        "name": "Energy Consumption",
+        "ylabel": "Energy Consumption (J)",
+        "column": "Energy"
+    },
+
+    "Utility": {
+        "name": "Utility",
+        "ylabel": "Utility",
+        "column": "Utility"
+    }
+}
+
+# =====================================================================
+# 4. LOAD AND VALIDATE DATA
+# =====================================================================
+
+if not FILE_PATH.exists():
+    raise FileNotFoundError(f"Dataset not found: {FILE_PATH}")
+
+df = pd.read_csv(FILE_PATH)
+
+df.columns = df.columns.str.strip()
+
+required_columns = ["Epoch"]
+
+for model in MODELS:
+    for metric in METRICS:
+        required_columns.append(f"{model}_{metric}")
+
+missing_columns = [
+    col for col in required_columns
+    if col not in df.columns
+]
+
+if missing_columns:
+    raise ValueError(
+        f"Missing required columns:\n{missing_columns}"
+    )
+
+df = df[required_columns].copy()
+
+for col in required_columns:
+    df[col] = pd.to_numeric(df[col], errors="coerce")
+
+df = df.dropna(subset=["Epoch"])
+df = df.sort_values("Epoch").reset_index(drop=True)
+
+# Average duplicate epoch records, if present
+if df["Epoch"].duplicated().any():
+    print("Duplicate epochs detected. Averaging duplicate records.")
+    df = df.groupby("Epoch", as_index=False).mean()
+
+# Replace infinite values with NaN
+df = df.replace([np.inf, -np.inf], np.nan)
+
+# Report dataset information
+print("\n" + "=" * 75)
+print("UAV PERFORMANCE DATASET")
+print("=" * 75)
+
+print(f"Dataset: {FILE_PATH.name}")
+print(f"Number of epochs: {len(df)}")
+print(f"First epoch: {df['Epoch'].min()}")
+print(f"Last epoch: {df['Epoch'].max()}")
+print(f"Smoothing window: {SMOOTHING_WINDOW}")
+
+# =====================================================================
+# 5. SMOOTHING FUNCTION
+# =====================================================================
+
+def smooth_curve(series, window=SMOOTHING_WINDOW):
+
+    return (
+        series
+        .rolling(
+            window=window,
+            min_periods=1,
+            center=True
+        )
+        .mean()
+    )
+
+# =====================================================================
+# 6. PLOT SEVEN SMOOTHED CONVERGENCE CURVES
+# =====================================================================
+
+print("\nGenerating smoothed convergence plots...")
+
+for metric, info in METRICS.items():
+
+    fig, ax = plt.subplots(figsize=(10, 6.5))
+
+    for model in MODELS:
+
+        column = f"{model}_{metric}"
+
+        valid = df[["Epoch", column]].dropna()
+
+        if valid.empty:
+            continue
+
+        smoothed = smooth_curve(valid[column])
+
+        ax.plot(
+            valid["Epoch"],
+            smoothed,
+            label=model,
+            marker=MARKERS[model],
+            markevery=max(1, len(valid) // 12),
+            markersize=6,
+            linewidth=2.5,
+            alpha=0.95
+        )
+
+    ax.set_xlabel("Epoch", fontweight="bold")
+    ax.set_ylabel(info["ylabel"], fontweight="bold")
+
+    ax.grid(
+        True,
+        linestyle="--",
+        linewidth=0.7,
+        alpha=0.45
+    )
+
+    ax.legend(
+        loc="upper center",
+        bbox_to_anchor=(0.5, 1.18),
+        ncol=4,
+        frameon=False,
+        handlelength=2.5,
+        columnspacing=1.5
+    )
+
+    ax.tick_params(
+        axis="both",
+        direction="in",
+        length=5,
+        width=1.2
+    )
+
+    for spine in ax.spines.values():
+        spine.set_linewidth(1.3)
+
+    plt.tight_layout()
+
+    filename = f"{metric}_Convergence"
+
+    fig.savefig(
+        OUTPUT_DIR / f"{filename}1.png",
+        dpi=DPI,
+        bbox_inches="tight"
+    )
+
+    fig.savefig(
+        OUTPUT_DIR / f"{filename}1.eps",
+        format="eps",
+        dpi=DPI,
+        bbox_inches="tight"
+    )
+
+    fig.savefig(
+        OUTPUT_DIR / f"{filename}1.pdf",
+        format="pdf",
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+print("Seven convergence plots saved successfully.")
+
+# =====================================================================
+# 7. HAC STATISTICAL FUNCTIONS
+# =====================================================================
+
+def get_hac_lag(n):
+
+    """
+    Automatic Newey-West lag selection.
+    """
+
+    if n < 5:
+        return 0
+
+    lag = int(np.floor(4 * (n / 100) ** (2 / 9)))
+
+    return max(1, min(lag, n - 1))
+
+
+def hac_mean_statistics(series):
+
+    """
+    Estimate the mean and its 95% HAC confidence interval.
+
+    HAC standard errors account for heteroskedasticity
+    and serial correlation across epochs.
+    """
+
+    values = pd.Series(series).dropna().to_numpy(dtype=float)
+
+    n = len(values)
+
+    if n == 0:
+        return {
+            "N": 0,
+            "Mean": np.nan,
+            "Std": np.nan,
+            "Median": np.nan,
+            "HAC_SE": np.nan,
+            "CI_Lower": np.nan,
+            "CI_Upper": np.nan
+        }
+
+    mean = np.mean(values)
+    std = np.std(values, ddof=1) if n > 1 else np.nan
+    median = np.median(values)
+
+    if n < 3:
+        return {
+            "N": n,
+            "Mean": mean,
+            "Std": std,
+            "Median": median,
+            "HAC_SE": np.nan,
+            "CI_Lower": np.nan,
+            "CI_Upper": np.nan
+        }
+
+    X = np.ones((n, 1))
+
+    model = sm.OLS(values, X)
+
+    lag = get_hac_lag(n)
+
+    result = model.fit(
+        cov_type="HAC",
+        cov_kwds={"maxlags": lag}
+    )
+
+    hac_se = float(result.bse[0])
+
+    z_value = norm.ppf(0.975)
+
+    lower = mean - z_value * hac_se
+    upper = mean + z_value * hac_se
+
+    return {
+        "N": n,
+        "Mean": mean,
+        "Std": std,
+        "Median": median,
+        "HAC_SE": hac_se,
+        "CI_Lower": lower,
+        "CI_Upper": upper
+    }
+
+# =====================================================================
+# 8. DESCRIPTIVE STATISTICS AND 95% CONFIDENCE INTERVALS
+# =====================================================================
+
+statistics = []
+
+print("\n" + "=" * 95)
+print("DESCRIPTIVE STATISTICS: MEAN PERFORMANCE WITH 95% HAC CI")
+print("=" * 95)
+
+for metric, info in METRICS.items():
+
+    print(f"\nMETRIC: {info['name']}")
+
+    for model in MODELS:
+
+        column = f"{model}_{metric}"
+
+        stats = hac_mean_statistics(df[column])
+
+        row = {
+            "Metric": metric,
+            "Metric_Name": info["name"],
+            "Model": model,
+            **stats
+        }
+
+        statistics.append(row)
+
+        print(
+            f"{model:8s} | "
+            f"Mean = {stats['Mean']:12.5f} | "
+            f"SD = {stats['Std']:10.5f} | "
+            f"95% CI = "
+            f"[{stats['CI_Lower']:.5f}, "
+            f"{stats['CI_Upper']:.5f}] | "
+            f"N = {stats['N']}"
+        )
+
+stats_df = pd.DataFrame(statistics)
+
+stats_df.to_csv(
+    OUTPUT_DIR / "UAV_Descriptive_Statistics_95CI.csv",
+    index=False
+)
+
+# =====================================================================
+# 9. GENERATE SEVEN BAR CHARTS WITH 95% HAC CONFIDENCE INTERVALS
+# =====================================================================
+
+print("\nGenerating statistical bar charts...")
+
+for metric, info in METRICS.items():
+
+    subset = (
+        stats_df[stats_df["Metric"] == metric]
+        .set_index("Model")
+        .reindex(MODELS.keys())
+    )
+
+    models = list(MODELS.keys())
+
+    means = subset["Mean"].to_numpy()
+
+    lower = subset["CI_Lower"].to_numpy()
+    upper = subset["CI_Upper"].to_numpy()
+
+    errors = np.vstack([
+        np.maximum(0, means - lower),
+        np.maximum(0, upper - means)
+    ])
+
+    fig, ax = plt.subplots(figsize=(9, 6.5))
+
+    x = np.arange(len(models))
+
+    bars = ax.bar(
+        x,
+        means,
+        width=0.62,
+        yerr=errors,
+        capsize=7,
+        error_kw={
+            "elinewidth": 1.8,
+            "capthick": 1.8
+        },
+        edgecolor="black",
+        linewidth=1.2,
+        alpha=0.88
+    )
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(models)
+
+    ax.set_ylabel(
+        f"Mean {info['ylabel']}",
+        fontweight="bold"
+    )
+
+    ax.grid(
+        axis="y",
+        linestyle="--",
+        linewidth=0.7,
+        alpha=0.45
+    )
+
+    ax.set_axisbelow(True)
+
+    ax.tick_params(
+        axis="both",
+        direction="in",
+        length=5,
+        width=1.2
+    )
+
+    for spine in ax.spines.values():
+        spine.set_linewidth(1.3)
+
+    # Dynamic y-axis range, including negative values if present
+    valid_values = np.concatenate([
+        means[np.isfinite(means)],
+        lower[np.isfinite(lower)],
+        upper[np.isfinite(upper)]
+    ])
+
+    if len(valid_values):
+        ymin = min(0, np.min(valid_values))
+        ymax = np.max(valid_values)
+
+        margin = max((ymax - ymin) * 0.18, 0.05)
+
+        ax.set_ylim(
+            ymin - margin if ymin < 0 else 0,
+            ymax + margin
+        )
+
+    plt.tight_layout()
+
+    filename = f"{metric}_Mean_95CI"
+
+    fig.savefig(
+        OUTPUT_DIR / f"{filename}1.png",
+        dpi=DPI,
+        bbox_inches="tight"
+    )
+
+    fig.savefig(
+        OUTPUT_DIR / f"{filename}1.eps",
+        format="eps",
+        dpi=DPI,
+        bbox_inches="tight"
+    )
+
+    fig.savefig(
+        OUTPUT_DIR / f"{filename}1.pdf",
+        format="pdf",
+        dpi=DPI,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+print("Seven mean-performance bar charts saved.")
+
+# =====================================================================
+# 10. PAIRWISE PAIRED STATISTICAL COMPARISONS
+# =====================================================================
+
+"""
+Models are compared at matching epochs.
+
+For each metric:
+    1. Align the four model series by epoch.
+    2. Calculate paired epoch-wise differences.
+    3. Estimate the mean difference and HAC standard error.
+    4. Calculate a two-sided HAC z-test.
+    5. Apply Holm correction across the six model comparisons
+       within each metric.
+
+Positive difference means the first model has a higher value.
+Whether that is better depends on the metric.
+"""
+
+pairwise_results = []
+
+print("\n" + "=" * 100)
+print("PAIRWISE STATISTICAL COMPARISONS")
+print("=" * 100)
+
+for metric, info in METRICS.items():
+
+    metric_results = []
+
+    for model_a, model_b in itertools.combinations(MODELS.keys(), 2):
+
+        col_a = f"{model_a}_{metric}"
+        col_b = f"{model_b}_{metric}"
+
+        paired = df[["Epoch", col_a, col_b]].dropna()
+
+        a = paired[col_a].to_numpy(dtype=float)
+        b = paired[col_b].to_numpy(dtype=float)
+
+        difference = a - b
+
+        n = len(difference)
+
+        if n < 3:
+            continue
+
+        mean_diff = np.mean(difference)
+
+        X = np.ones((n, 1))
+
+        result = sm.OLS(difference, X).fit(
+            cov_type="HAC",
+            cov_kwds={
+                "maxlags": get_hac_lag(n)
+            }
+        )
+
+        se = float(result.bse[0])
+
+        if se > 0 and np.isfinite(se):
+            z_stat = mean_diff / se
+            p_value = 2 * norm.sf(abs(z_stat))
+        else:
+            z_stat = np.nan
+            p_value = np.nan
+
+        z_critical = norm.ppf(0.975)
+
+        ci_lower = mean_diff - z_critical * se
+        ci_upper = mean_diff + z_critical * se
+
+        metric_results.append({
+            "Metric": metric,
+            "Model_A": model_a,
+            "Model_B": model_b,
+            "N_Paired_Epochs": n,
+            "Mean_Difference_A_minus_B": mean_diff,
+            "HAC_SE": se,
+            "CI_Lower_95": ci_lower,
+            "CI_Upper_95": ci_upper,
+            "Z_Statistic": z_stat,
+            "P_Value": p_value
+        })
+
+    # Holm correction separately within each metric
+    valid_indices = [
+        i for i, row in enumerate(metric_results)
+        if np.isfinite(row["P_Value"])
+    ]
+
+    if valid_indices:
+
+        raw_p = [
+            metric_results[i]["P_Value"]
+            for i in valid_indices
+        ]
+
+        reject, adjusted_p, _, _ = multipletests(
+            raw_p,
+            alpha=0.05,
+            method="holm"
+        )
+
+        for idx, p_adj, significant in zip(
+            valid_indices,
+            adjusted_p,
+            reject
+        ):
+
+            metric_results[idx]["Holm_Adjusted_P"] = p_adj
+
+            metric_results[idx]["Significant_At_0.05"] = bool(
+                significant
+            )
+
+    for row in metric_results:
+
+        if "Holm_Adjusted_P" not in row:
+            row["Holm_Adjusted_P"] = np.nan
+            row["Significant_At_0.05"] = False
+
+        pairwise_results.append(row)
+
+        print(
+            f"{metric:10s} | "
+            f"{row['Model_A']:6s} vs {row['Model_B']:6s} | "
+            f"Difference = "
+            f"{row['Mean_Difference_A_minus_B']:12.5f} | "
+            f"Adjusted p = "
+            f"{row['Holm_Adjusted_P']:.6g} | "
+            f"Significant = "
+            f"{row['Significant_At_0.05']}"
+        )
+
+pairwise_df = pd.DataFrame(pairwise_results)
+
+pairwise_df.to_csv(
+    OUTPUT_DIR / "UAV_Pairwise_Statistical_Comparisons1.csv",
+    index=False
+)
+
+# =====================================================================
+# 11. EXPORT CLEANED DATA AND SUMMARY TABLE
+# =====================================================================
+
+df.to_csv(
+    OUTPUT_DIR / "UAV_Cleaned_Metrics1.csv",
+    index=False
+)
+
+# Mean and 95% CI summary in wide format
+summary_table = stats_df.pivot(
+    index="Metric",
+    columns="Model",
+    values="Mean"
+)
+
+summary_table.to_csv(
+    OUTPUT_DIR / "UAV_Model_Mean_Summary1.csv"
+)
+
+# =====================================================================
+# 12. FINAL RESULTS
+# =====================================================================
+
+print("\n" + "=" * 95)
+print("UAV PERFORMANCE ANALYSIS COMPLETED")
+print("=" * 95)
+
+print(f"\nOutput directory:\n{OUTPUT_DIR}")
+
+print("\nGenerated convergence plots:")
+for metric in METRICS:
+    print(f"  - {metric}_Convergence (PNG, EPS, PDF)")
+
+print("\nGenerated statistical bar charts:")
+for metric in METRICS:
+    print(f"  - {metric}_Mean_95CI (PNG, EPS, PDF)")
+
+print("\nGenerated CSV files:")
+for filename in [
+    "UAV_Descriptive_Statistics_95CI1.csv",
+    "UAV_Pairwise_Statistical_Comparisons1.csv",
+    "UAV_Model_Mean_Summary1.csv",
+    "UAV_Cleaned_Metrics1.csv"
+]:
+    print(f"  - {filename}")
+
+print("\nAnalysis finished successfully.")

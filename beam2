@@ -1,0 +1,602 @@
+
+import numpy as np
+import matplotlib.pyplot as plt
+import pandas as pd
+
+from scipy.special import spherical_jn, eval_legendre
+from scipy.signal import find_peaks
+
+# ============================================================
+# 1. UAV-ULA SYSTEM CONFIGURATION
+# ============================================================
+
+C = 3e8
+FC = 3.5e9
+LAMBDA = C / FC
+
+NT = 16                        # Number of antenna elements
+D = LAMBDA / 2                 # Antenna spacing
+K = 2 * np.pi / LAMBDA
+
+THETA_0 = 20.0                 # FIXED desired AoD (degrees)
+
+PTX = 1.0                      # Total transmitter input power (W)
+
+N_MAX = 32
+
+# All LP truncation orders to investigate
+LP_ORDERS = [0, 1, 2, 3, 4, 6, 8,
+             10, 12, 16, 20, 24, 28, 32]
+
+# Angular observation range
+THETA = np.linspace(-90, 90, 3601)
+
+NU = np.sin(np.deg2rad(THETA))
+
+# Centered ULA antenna positions
+M = np.arange(NT)
+
+X = (M - (NT - 1) / 2) * D
+
+# Normalized element positions
+Z = K * X
+
+EPS = 1e-15
+
+# Plotting configuration
+plt.rcParams['font.family'] = 'Times New Roman'
+plt.rcParams['font.size'] = 12
+plt.rcParams['axes.labelsize'] = 14
+plt.rcParams['legend.fontsize'] = 9
+plt.rcParams['axes.linewidth'] = 1.2
+
+
+# ============================================================
+# 2. EXACT PHYSICAL ULA STEERING VECTOR
+# ============================================================
+
+def exact_steering(theta_deg):
+
+    nu = np.sin(np.deg2rad(theta_deg))
+
+    return np.exp(-1j * Z * nu)
+
+
+# ============================================================
+# 3. LEGENDRE POLYNOMIAL STEERING VECTOR
+# ============================================================
+
+def lp_steering(theta_deg, N):
+
+    nu = np.sin(np.deg2rad(theta_deg))
+
+    a_lp = np.zeros(NT, dtype=complex)
+
+    for n in range(N + 1):
+
+        # Spherical Bessel function for signed arguments
+        jn = spherical_jn(n, np.abs(Z))
+
+        jn = jn * np.where(
+            Z < 0, (-1)**n, 1.0
+        )
+
+        # Legendre polynomial
+        Pn = eval_legendre(n, nu)
+
+        # Legendre expansion coefficient
+        coefficient = (
+            (2*n + 1)
+            * ((-1j)**n)
+            * jn
+            * Pn
+        )
+
+        a_lp += coefficient
+
+    return a_lp
+
+
+# ============================================================
+# 4. LP-BASED BEAMFORMING WEIGHTS
+# ============================================================
+
+def get_weights(N):
+
+    # Same desired AoD for every truncation order
+    a_approx = lp_steering(THETA_0, N)
+
+    norm = np.linalg.norm(a_approx)
+
+    if norm < EPS:
+        raise ValueError(
+            f"Invalid steering vector at LP order {N}"
+        )
+
+    # Unit-norm matched-filter beamforming
+    return a_approx / norm
+
+
+# ============================================================
+# 5. CALCULATE ALL BEAMFORMING QUANTITIES
+# ============================================================
+
+def evaluate_lp_order(N):
+
+    # Approximate steering vector at fixed desired AoD
+    a_approx = lp_steering(THETA_0, N)
+
+    # Exact steering vector at the same AoD
+    a_exact_target = exact_steering(THETA_0)
+
+    # LP-based beamforming weights
+    w = get_weights(N)
+
+    # Exact physical steering vectors over all angles
+    A = np.exp(
+        -1j * np.outer(NU, Z)
+    )
+
+    # Complex beam response
+    response = np.conjugate(A) @ w
+
+    # Beam response magnitude
+    response_magnitude = np.abs(response)
+
+    # Beam response phase
+    response_phase = np.angle(response, deg=True)
+
+    # Array power gain (relative to one isotropic element)
+    array_gain = np.abs(response)**2
+
+    # Transmitted directional power proxy
+    # Total input power is normalized to PTX
+    beam_power = PTX * array_gain / NT
+
+    # Normalized beam power
+    normalized_power = array_gain / NT
+
+    # Normalized radiation intensity distribution
+    # This is a relative angular intensity, not an
+    # independently calibrated absolute W/sr measurement.
+    beam_intensity = (
+        array_gain / np.max(array_gain)
+    )
+
+    # LP truncation error
+    truncation_error = (
+        np.linalg.norm(a_exact_target - a_approx)
+        / np.linalg.norm(a_exact_target)
+    )
+
+    # Beamforming gain at desired AoD
+    target_index = np.argmin(
+        np.abs(THETA - THETA_0)
+    )
+
+    target_gain = array_gain[target_index]
+
+    return {
+        "weights": w,
+        "response": response,
+        "response_magnitude": response_magnitude,
+        "response_phase": response_phase,
+        "array_gain": array_gain,
+        "beam_power": beam_power,
+        "normalized_power": normalized_power,
+        "beam_intensity": beam_intensity,
+        "truncation_error": truncation_error,
+        "target_gain": target_gain
+    }
+
+
+# ============================================================
+# 6. EVALUATE ALL TRUNCATION ORDERS
+# ============================================================
+
+RESULTS = {}
+
+for N in LP_ORDERS:
+
+    RESULTS[N] = evaluate_lp_order(N)
+
+print("\nFixed UAV Beamforming Configuration")
+print("-----------------------------------")
+print(f"Carrier frequency: {FC/1e9:.2f} GHz")
+print(f"Number of antennas: {NT}")
+print(f"Antenna spacing: {D/LAMBDA:.2f} lambda")
+print(f"Fixed AoD: {THETA_0:.2f} degrees")
+print(f"Transmit power: {PTX:.2f} W")
+print(f"LP truncation orders: {LP_ORDERS}")
+
+
+# ============================================================
+# 7. PLOT 1: COMPLEX BEAM RESPONSE MAGNITUDE
+# ============================================================
+
+plt.figure(figsize=(11, 6))
+
+for N in LP_ORDERS:
+
+    response = RESULTS[N]["response_magnitude"]
+
+    # Normalize field magnitude to NT
+    response_db = 20 * np.log10(
+        np.maximum(response / NT, EPS)
+    )
+
+    plt.plot(
+        THETA,
+        response_db,
+        linewidth=1.5,
+        label=f"N={N}"
+    )
+
+plt.axvline(
+    THETA_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5,
+    label='Fixed AoD'
+)
+
+plt.xlabel('Observation Angle (degrees)')
+plt.ylabel('Normalized Beam Response (dB)')
+
+plt.xlim(-90, 90)
+plt.ylim(-60, 2)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+plt.legend(ncol=3, loc='lower center')
+
+plt.tight_layout()
+
+plt.savefig(
+    '01_Beam_Response.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+
+
+# ============================================================
+# 8. PLOT 2: BEAM POWER
+# ============================================================
+
+plt.figure(figsize=(11, 6))
+
+for N in LP_ORDERS:
+
+    power = RESULTS[N]["beam_power"]
+
+    power_db = 10 * np.log10(
+        np.maximum(power, EPS)
+    )
+
+    plt.plot(
+        THETA,
+        power_db,
+        linewidth=1.6,
+        label=f"N={N}"
+    )
+
+plt.axvline(
+    THETA_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5
+)
+
+plt.xlabel('Observation Angle (degrees)')
+plt.ylabel('Directional Beam Power (dBW)')
+
+plt.xlim(-90, 90)
+plt.ylim(-50, 20)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+plt.legend(ncol=3, loc='lower center')
+
+plt.tight_layout()
+
+plt.savefig(
+    '02_Beam_Power.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+
+
+# ============================================================
+# 9. PLOT 3: NORMALIZED BEAM INTENSITY
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for N in LP_ORDERS:
+
+    intensity = RESULTS[N]["beam_intensity"]
+
+    intensity_db = 10 * np.log10(
+        np.maximum(intensity, EPS)
+    )
+
+    plt.plot(
+        THETA,
+        intensity_db,
+        linewidth=1.6,
+        label=f"N={N}"
+    )
+
+plt.axvline(
+    THETA_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5
+)
+
+plt.xlabel('Observation Angle (degrees)')
+plt.ylabel('Normalized Radiation Intensity (dB)')
+
+plt.xlim(-90, 90)
+plt.ylim(-50, 2)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+plt.legend(ncol=3, loc='lower center')
+
+plt.tight_layout()
+
+plt.savefig(
+    '03_Beam_Intensity.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+
+
+# ============================================================
+# 10. PLOT 4: LP TRUNCATION ERROR
+# ============================================================
+
+ERRORS = [
+    RESULTS[N]["truncation_error"]
+    for N in LP_ORDERS
+]
+
+plt.figure(figsize=(9, 5.5))
+
+plt.semilogy(
+    LP_ORDERS,
+    ERRORS,
+    'o-',
+    linewidth=2,
+    markersize=6
+)
+
+plt.xlabel('LP Truncation Order (N)')
+plt.ylabel('Relative Steering Vector Error')
+
+plt.xticks(LP_ORDERS)
+
+plt.grid(True, which='both',
+         linestyle='--', alpha=0.45)
+
+plt.tight_layout()
+
+plt.savefig(
+    '04_Truncation_Error.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+
+
+# ============================================================
+# 11. POLAR BEAMFORMING PATTERN
+# ============================================================
+
+plt.figure(figsize=(8, 8))
+
+ax = plt.subplot(111, projection='polar')
+
+for N in [0, 2, 4, 8, 12, 16, 24, 32]:
+
+    intensity = RESULTS[N]["beam_intensity"]
+
+    intensity_db = 10 * np.log10(
+        np.maximum(intensity, EPS)
+    )
+
+    # Clip only for polar display
+    intensity_db = np.maximum(intensity_db, -40)
+
+    ax.plot(
+        np.deg2rad(THETA),
+        intensity_db,
+        linewidth=1.5,
+        label=f"N={N}"
+    )
+
+ax.set_theta_zero_location('N')
+ax.set_theta_direction(-1)
+
+ax.set_thetamin(-90)
+ax.set_thetamax(90)
+
+ax.set_rlim(-40, 0)
+
+ax.set_title(
+    'LP-Based UAV Radiation Pattern',
+    pad=25
+)
+
+ax.legend(
+    loc='lower center',
+    bbox_to_anchor=(0.5, -0.2),
+    ncol=3
+)
+
+plt.tight_layout()
+
+plt.savefig(
+    '05_Polar_Beamforming.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+
+
+# ============================================================
+# 12. ANTENNA PERFORMANCE STATISTICS
+# ============================================================
+
+def antenna_statistics(N):
+
+    result = RESULTS[N]
+
+    power = result["array_gain"]
+
+    power_db = 10 * np.log10(
+        np.maximum(power, EPS)
+    )
+
+    # Peak response
+    peak_idx = np.argmax(power)
+
+    peak_angle = THETA[peak_idx]
+
+    peak_gain_linear = power[peak_idx]
+
+    peak_gain_db = 10 * np.log10(
+        max(peak_gain_linear, EPS)
+    )
+
+    # -3 dB half-power beamwidth
+    threshold = peak_gain_db - 3
+
+    left_idx = peak_idx
+    right_idx = peak_idx
+
+    while (
+        left_idx > 0
+        and power_db[left_idx - 1] >= threshold
+    ):
+        left_idx -= 1
+
+    while (
+        right_idx < len(THETA) - 1
+        and power_db[right_idx + 1] >= threshold
+    ):
+        right_idx += 1
+
+    hpbw = THETA[right_idx] - THETA[left_idx]
+
+    # Peak sidelobe level
+    peaks, _ = find_peaks(power_db)
+
+    sidelobe_peaks = peaks[
+        (peaks < left_idx) | (peaks > right_idx)
+    ]
+
+    if len(sidelobe_peaks) > 0:
+
+        psl = (
+            np.max(power_db[sidelobe_peaks])
+            - peak_gain_db
+        )
+
+    else:
+
+        psl = np.nan
+
+    # Gain at fixed desired AoD
+    target_idx = np.argmin(
+        np.abs(THETA - THETA_0)
+    )
+
+    target_gain = power[target_idx]
+
+    target_gain_db = 10 * np.log10(
+        max(target_gain, EPS)
+    )
+
+    # Beam pointing error
+    pointing_error = abs(
+        peak_angle - THETA_0
+    )
+
+    # Steering-vector approximation error
+    truncation_error = result["truncation_error"]
+
+    # Power at desired AoD
+    desired_power = result["beam_power"][target_idx]
+
+    return {
+        "N": N,
+        "Peak angle (deg)": peak_angle,
+        "Pointing error (deg)": pointing_error,
+        "Peak array gain (dBi)": peak_gain_db,
+        "Target gain (dBi)": target_gain_db,
+        "HPBW (deg)": hpbw,
+        "PSLL (dB)": psl,
+        "Desired power (W)": desired_power,
+        "Truncation error": truncation_error
+    }
+
+
+# ============================================================
+# 13. PRINT ANTENNA STATISTICS
+# ============================================================
+
+statistics = []
+
+for N in LP_ORDERS:
+
+    statistics.append(
+        antenna_statistics(N)
+    )
+
+df = pd.DataFrame(statistics)
+
+print("\n")
+print("=" * 115)
+print("UAV LP-BASED BEAMFORMING: ANTENNA PERFORMANCE STATISTICS")
+print("=" * 115)
+
+print(
+    df.to_string(
+        index=False,
+        float_format=lambda x: f"{x:.6f}"
+    )
+)
+
+df.to_csv(
+    'LP_Antenna_Statistics.csv',
+    index=False
+)
+
+print("\nStatistics saved to LP_Antenna_Statistics.csv")
+
+
+# ============================================================
+# 14. OPTIONAL: PRINT DDPG ACTION CANDIDATES
+# ============================================================
+
+print("\n")
+print("=" * 70)
+print("DDPG ADAPTIVE LP TRUNCATION-ORDER ACTION SPACE")
+print("=" * 70)
+
+for N in LP_ORDERS:
+
+    print(
+        f"Action N={N:2d} | "
+        f"Error={RESULTS[N]['truncation_error']:.8e} | "
+        f"Target gain={10*np.log10(max(RESULTS[N]['target_gain'], EPS)):.4f} dBi"
+    )
+
+print("\nFixed AoD maintained for every LP action.")

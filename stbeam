@@ -1,0 +1,56 @@
+E:\Abrokwa\Pychartsim\pythonProject1\oran_zenodo_data\Scripts\python.exe E:\Abrokwa\PycharmProjects\pythonProject1\pythonProject3\main.py 
+
+Fixed UAV Beamforming Configuration
+-----------------------------------
+Carrier frequency: 3.50 GHz
+Number of antennas: 16
+Antenna spacing: 0.50 lambda
+Fixed AoD: 20.00 degrees
+Transmit power: 1.00 W
+LP truncation orders: [0, 1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32]
+The PostScript backend does not support transparency; partially transparent artists will be rendered opaque.
+
+
+===================================================================================================================
+UAV LP-BASED BEAMFORMING: ANTENNA PERFORMANCE STATISTICS
+===================================================================================================================
+ N  Peak angle (deg)  Pointing error (deg)  Peak array gain (dBi)  Target gain (dBi)  HPBW (deg)  PSLL (dB)  Desired power (W)  Truncation error
+ 0        -61.050000             81.050000               1.551010           0.387658  140.400000        NaN           0.068335          0.965338
+ 1         62.100000             42.100000               5.164249           1.585883   44.500000  -3.147620           0.090047          0.953993
+ 2         13.850000              6.150000               3.057360           2.660095   59.100000  -4.017879           0.115316          0.940579
+ 3         20.300000              0.300000               4.894192           4.893412   37.150000  -6.160715           0.192851          0.898417
+ 4         20.450000              0.450000               4.893711           4.892227   37.150000  -6.128372           0.192798          0.898446
+ 6         23.100000              3.100000               7.197136           6.910162   21.750000  -8.059990           0.306829          0.832636
+ 8         20.250000              0.250000               8.229211           8.225963   16.500000 -11.176340           0.415409          0.764697
+10         19.000000              1.000000               8.833954           8.777477   14.300000 -11.597718           0.471659          0.726888
+12         20.000000              0.000000               9.305082           9.305082   12.950000 -12.791166           0.532584          0.683720
+16         20.400000              0.400000              11.080460          11.055325    8.650000 -13.201177           0.796916          0.452895
+20         19.600000              0.400000              11.621219          11.586784    7.550000 -11.887752           0.900655          0.316109
+24         19.900000              0.100000              12.035197          12.032817    6.750000 -12.746809           0.998072          0.044452
+28         20.000000              0.000000              12.041112          12.041112    6.700000 -13.111894           0.999980          0.004797
+32         20.000000              0.000000              12.041200          12.041200    6.700000 -13.145726           1.000000          0.000159
+
+Statistics saved to LP_Antenna_Statistics.csv
+
+
+======================================================================
+DDPG ADAPTIVE LP TRUNCATION-ORDER ACTION SPACE
+======================================================================
+Action N= 0 | Error=9.65338041e-01 | Target gain=0.3877 dBi
+Action N= 1 | Error=9.53993176e-01 | Target gain=1.5859 dBi
+Action N= 2 | Error=9.40578738e-01 | Target gain=2.6601 dBi
+Action N= 3 | Error=8.98416988e-01 | Target gain=4.8934 dBi
+Action N= 4 | Error=8.98446277e-01 | Target gain=4.8922 dBi
+Action N= 6 | Error=8.32635601e-01 | Target gain=6.9102 dBi
+Action N= 8 | Error=7.64696727e-01 | Target gain=8.2260 dBi
+Action N=10 | Error=7.26887766e-01 | Target gain=8.7775 dBi
+Action N=12 | Error=6.83719981e-01 | Target gain=9.3051 dBi
+Action N=16 | Error=4.52894640e-01 | Target gain=11.0553 dBi
+Action N=20 | Error=3.16108676e-01 | Target gain=11.5868 dBi
+Action N=24 | Error=4.44520311e-02 | Target gain=12.0328 dBi
+Action N=28 | Error=4.79700924e-03 | Target gain=12.0411 dBi
+Action N=32 | Error=1.58514598e-04 | Target gain=12.0412 dBi
+
+Fixed AoD maintained for every LP action.
+
+Process finished with exit code 0

@@ -1,0 +1,2277 @@
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from scipy.special import spherical_jn, eval_legendre
+from scipy.signal import find_peaks
+from mpl_toolkits.mplot3d import Axes3D
+from matplotlib.colors import Normalize
+from matplotlib.cm import ScalarMappable
+# ============================================================
+# 1. UAV-ULA CONFIGURATION
+# ============================================================
+
+C = 3e8
+FC = 3.5e9
+LAMBDA = C / FC
+K = 2 * np.pi / LAMBDA
+
+NT = 16
+D = LAMBDA / 2
+
+PTX = 1.0
+
+# FIXED desired departure direction
+PHI_0 = 20.0       # Azimuth AoD (degrees)
+EL_0 = 0.0         # Elevation AoD (degrees)
+
+N_MAX = 20
+LP_ORDERS = np.arange(N_MAX + 1)
+
+# Selected orders for radiation-pattern visualization
+#DISPLAY_ORDERS = [0, 2, 4, 8, 12, 16, 24, 32]
+DISPLAY_ORDERS = [0,3,4,10,20]
+
+EPS = 1e-15
+
+plt.rcParams['font.family'] = 'Times New Roman'
+plt.rcParams['font.size'] = 18
+plt.rcParams['axes.labelsize'] = 22
+plt.rcParams['axes.linewidth'] = 1.2
+
+
+# ============================================================
+# 2. ULA ANTENNA ELEMENT POSITIONS
+# ============================================================
+
+M = np.arange(NT)
+
+X = (M - (NT - 1) / 2) * D
+
+Z = K * X
+
+
+# ============================================================
+# 3. EXACT STEERING VECTOR
+# ============================================================
+
+def exact_steering(u):
+
+    return np.exp(-1j * Z * u)
+
+
+# ============================================================
+# 4. LEGENDRE POLYNOMIAL STEERING VECTOR
+# ============================================================
+
+def lp_steering(u, N):
+
+    a_lp = np.zeros(NT, dtype=complex)
+
+    for n in range(N + 1):
+
+        # Spherical Bessel function
+        jn = spherical_jn(n, np.abs(Z))
+
+        # Account for negative antenna positions
+        jn *= np.where(Z < 0, (-1)**n, 1.0)
+
+        # Legendre polynomial
+        Pn = eval_legendre(n, u)
+
+        # Finite LP expansion
+        a_lp += (
+            (2*n + 1)
+            * ((-1j)**n)
+            * jn
+            * Pn
+        )
+
+    return a_lp
+
+
+# ============================================================
+# 5. FIXED DESIRED AoD
+# ============================================================
+
+def direction_cosine(phi, elevation):
+
+    phi = np.deg2rad(phi)
+    elevation = np.deg2rad(elevation)
+
+    return np.cos(elevation) * np.sin(phi)
+
+
+U_0 = direction_cosine(PHI_0, EL_0)
+
+A_EXACT_TARGET = exact_steering(U_0)
+
+
+# ============================================================
+# 6. LP BEAMFORMING WEIGHTS
+# ============================================================
+
+def get_weights(N):
+
+    a = lp_steering(U_0, N)
+
+    norm = np.linalg.norm(a)
+
+    if norm < EPS:
+        raise ValueError("Invalid LP steering vector.")
+
+    return a / norm
+
+
+# ============================================================
+# 7. ARRAY RESPONSE FOR ARBITRARY DIRECTIONS
+# ============================================================
+
+def array_response(u, weights):
+
+    # u can be a scalar or multidimensional array
+    u = np.asarray(u)
+
+    A = np.exp(
+        -1j * np.expand_dims(u, axis=-1) * Z
+    )
+
+    return np.sum(
+        np.conjugate(A) * weights,
+        axis=-1
+    )
+
+
+# ============================================================
+# 8. 2D AZIMUTH PLANE
+# ============================================================
+
+PHI = np.linspace(-90, 90, 1801)
+
+# Fixed elevation cut
+EL_FIXED = EL_0
+
+U_2D = direction_cosine(PHI, EL_FIXED)
+
+
+# ============================================================
+# 9. 3D AZIMUTH-ELEVATION PLANE
+# ============================================================
+
+PHI_3D = np.linspace(-180, 180, 361)
+
+EL_3D = np.linspace(-90, 90, 181)
+
+PHI_GRID, EL_GRID = np.meshgrid(
+    PHI_3D, EL_3D
+)
+
+U_3D = direction_cosine(
+    PHI_GRID, EL_GRID
+)
+
+
+
+# ============================================================
+# 10. EVALUATE ALL TRUNCATION ORDERS
+# ============================================================
+
+RESULTS = {}
+
+for N in LP_ORDERS:
+
+    w = get_weights(N)
+
+    # --------------------------------------------------------
+    # 2D AZIMUTH RESPONSE
+    # --------------------------------------------------------
+
+    B_2D = array_response(U_2D, w)
+
+    RESPONSE_2D = np.abs(B_2D)
+
+    # Normalized beam response (amplitude)
+    NORMALIZED_RESPONSE_2D = (
+        RESPONSE_2D /
+        max(np.max(RESPONSE_2D), EPS)
+    )
+
+    # Azimuth-dependent beam power
+    POWER_2D = (
+        PTX * RESPONSE_2D**2 / NT
+    )
+
+    # Peak-normalized azimuth radiation intensity
+    INTENSITY_2D = (
+        POWER_2D /
+        max(np.max(POWER_2D), EPS)
+    )
+
+    # --------------------------------------------------------
+    # 3D AZIMUTH-ELEVATION RESPONSE
+    # --------------------------------------------------------
+
+    B_3D = array_response(U_3D, w)
+
+    POWER_3D = (
+        PTX * np.abs(B_3D)**2 / NT
+    )
+
+    INTENSITY_3D = (
+        POWER_3D /
+        max(np.max(POWER_3D), EPS)
+    )
+
+    # --------------------------------------------------------
+    # FIXED DESIRED-DIRECTION PERFORMANCE
+    # --------------------------------------------------------
+
+    B_TARGET = array_response(U_0, w)
+
+    RESPONSE = np.abs(B_TARGET)
+
+    POWER = PTX * RESPONSE**2 / NT
+
+    INTENSITY = RESPONSE**2
+
+    # --------------------------------------------------------
+    # LP STEERING-VECTOR TRUNCATION ERROR
+    # --------------------------------------------------------
+
+    A_LP = lp_steering(U_0, N)
+
+    ERROR = (
+        np.linalg.norm(A_EXACT_TARGET - A_LP)
+        / np.linalg.norm(A_EXACT_TARGET)
+    )
+
+    # --------------------------------------------------------
+    # STORE RESULTS
+    # --------------------------------------------------------
+
+    RESULTS[N] = {
+
+        'weights': w,
+
+        # Target-direction metrics
+        'response': RESPONSE,
+        'power': POWER,
+        'intensity': INTENSITY,
+
+        # Truncation error
+        'error': ERROR,
+
+        # 2D angular metrics
+        'B_2D': B_2D,
+        'RESPONSE_2D': RESPONSE_2D,
+        'NORMALIZED_RESPONSE_2D': NORMALIZED_RESPONSE_2D,
+        'POWER_2D': POWER_2D,
+        'INTENSITY_2D': INTENSITY_2D,
+
+        # 3D angular metrics
+        'B_3D': B_3D,
+        'POWER_3D': POWER_3D,
+        'INTENSITY_3D': INTENSITY_3D
+    }
+
+for N in DISPLAY_ORDERS:
+
+    B = RESULTS[N]['B_2D']
+
+    # Raw array-factor magnitude
+    response = np.abs(B)
+
+    # Peak-normalized response
+    response_norm = response / max(np.max(response), EPS)
+
+    # Peak-normalized intensity
+    intensity_norm = response_norm**2
+
+    # Convert to dB
+    response_db = 20 * np.log10(
+        np.maximum(response_norm, EPS)
+    )
+
+    intensity_db = 10 * np.log10(
+        np.maximum(intensity_norm, EPS)
+    )
+
+    print(f"\nLP ORDER N = {N}")
+    print("-" * 45)
+
+    print("Normalized beam response")
+    print(f"Minimum: {np.min(response_db):.3f} dB")
+    print(f"Maximum: {np.max(response_db):.3f} dB")
+
+    print("\nNormalized beam intensity")
+    print(f"Minimum: {np.min(intensity_db):.3f} dB")
+    print(f"Maximum: {np.max(intensity_db):.3f} dB")
+
+    print("\nContinuity check")
+    print(f"All finite: {np.all(np.isfinite(B))}")
+    print(
+        "Maximum adjacent response change:",
+        np.max(np.abs(np.diff(response_norm)))
+    )
+# ============================================================
+# 14. 3D SPATIAL RADIATION PATTERNS (WITHOUT NORMALIZATION)
+# ============================================================
+
+from matplotlib.lines import Line2D
+from matplotlib.colors import Normalize
+from matplotlib.cm import ScalarMappable
+
+for N in DISPLAY_ORDERS:
+
+    # --------------------------------------------------------
+    # 1. RAW RADIATION INTENSITY
+    # --------------------------------------------------------
+
+    intensity = RESULTS[N]['POWER_3D']
+
+    intensity = np.maximum(intensity, 0.0)
+
+    # No peak normalization
+    # Radial distance represents square root of actual power
+    R = np.sqrt(intensity)
+
+    PHI_RAD = np.deg2rad(PHI_GRID)
+    EL_RAD = np.deg2rad(EL_GRID)
+
+    # --------------------------------------------------------
+    # 2. SPHERICAL RADIATION SURFACE
+    # Consistent with direction_cosine():
+    # u = cos(el) * sin(phi)
+    # --------------------------------------------------------
+
+    X_SURF = R * np.cos(EL_RAD) * np.sin(PHI_RAD)
+    Y_SURF = R * np.cos(EL_RAD) * np.cos(PHI_RAD)
+    Z_SURF = R * np.sin(EL_RAD)
+
+    # --------------------------------------------------------
+    # 3. COLOR REPRESENTS ACTUAL RADIATION POWER
+    # --------------------------------------------------------
+
+    cmap = plt.cm.jet
+
+    vmin = np.min(intensity)
+    vmax = np.max(intensity)
+
+    if np.isclose(vmin, vmax):
+        vmax = vmin + 1e-12
+
+    norm = Normalize(vmin=vmin, vmax=vmax)
+
+    FACE_COLORS = cmap(norm(intensity))
+
+    fig = plt.figure(figsize=(10, 8))
+
+    ax = fig.add_subplot(111, projection='3d')
+
+    surf = ax.plot_surface(
+        X_SURF,
+        Y_SURF,
+        Z_SURF,
+        facecolors=FACE_COLORS,
+        rcount=intensity.shape[0],
+        ccount=intensity.shape[1],
+        linewidth=0,
+        antialiased=True,
+        shade=False,
+        alpha=0.95
+    )
+
+    # --------------------------------------------------------
+    # 4. COLORBAR: ACTUAL RADIATION POWER
+    # --------------------------------------------------------
+
+    sm = ScalarMappable(norm=norm, cmap=cmap)
+    sm.set_array([])
+
+    cbar = fig.colorbar(
+        sm,
+        ax=ax,
+        shrink=0.68,
+        aspect=22,
+        pad=0.10
+    )
+
+    cbar.set_label(
+        'Radiation Power (W)',
+        fontsize=18
+    )
+
+    cbar.ax.tick_params(labelsize=14)
+
+    # --------------------------------------------------------
+    # 5. DESIRED AoD COORDINATES
+    # --------------------------------------------------------
+
+    phi_rad = np.deg2rad(PHI_0)
+    el_rad = np.deg2rad(EL_0)
+
+    phi_idx = np.argmin(
+        np.abs(PHI_3D - PHI_0)
+    )
+
+    el_idx = np.argmin(
+        np.abs(EL_3D - EL_0)
+    )
+
+    target_power = intensity[el_idx, phi_idx]
+
+    target_radius = np.sqrt(target_power)
+
+    dir_x = np.cos(el_rad) * np.sin(phi_rad)
+    dir_y = np.cos(el_rad) * np.cos(phi_rad)
+    dir_z = np.sin(el_rad)
+
+    # Exact AoD point on the unnormalized radiation surface
+    x_aod = target_radius * dir_x
+    y_aod = target_radius * dir_y
+    z_aod = target_radius * dir_z
+
+    # --------------------------------------------------------
+    # 6. UAV POSITION: ORIGIN
+    # --------------------------------------------------------
+
+    ax.scatter(
+        0, 0, 0,
+        color='white',
+        edgecolor='black',
+        marker='o',
+        s=115,
+        linewidth=2.0,
+        depthshade=False,
+        zorder=20
+    )
+
+    # --------------------------------------------------------
+    # 7. HIGHLY VISIBLE BEAM-DIRECTION ARROW
+    # --------------------------------------------------------
+
+    # First draw a thick black arrow as an outline
+    ax.quiver(
+        0, 0, 0,
+        x_aod, y_aod, z_aod,
+        color='black',
+        linewidth=0.0,
+        arrow_length_ratio=0.024,
+        pivot='tail',
+        normalize=False
+    )
+
+    # Overlay a bright red arrow
+    ax.quiver(
+        0, 0, 0,
+        x_aod, y_aod, z_aod,
+        color='#FF2020',
+        linewidth=0.5,
+        arrow_length_ratio=0.22,
+        pivot='tail',
+        normalize=False
+    )
+
+    # --------------------------------------------------------
+    # 8. UAV POSITION AND AoD MARKER
+    # --------------------------------------------------------
+
+    # UAV antenna-array position
+    #ax.scatter(
+        #0, 0, 0,
+        #color='cyan',
+       # edgecolor='black',
+       # marker='o',
+       # s=180,
+       # linewidth=12.5,
+       # depthshade=False,
+       # zorder=30
+   # )
+
+    # Desired AoD endpoint
+    #ax.scatter(
+       # x_aod, y_aod, z_aod,
+        #color='yellow',
+        #edgecolor='black',
+        #marker='*',
+        #s=0,
+        #linewidth=1.8,
+        #depthshade=False,
+        #zorder=35
+    #)
+
+    # --------------------------------------------------------
+    # 9. LEGEND: UAV POSITION AND BEAM DIRECTION
+    # --------------------------------------------------------
+
+    legend_elements = [
+
+        Line2D(
+            [0], [0],
+            marker='o',
+            linestyle='None',
+            markerfacecolor='cyan',
+            markeredgecolor='black',
+            markeredgewidth=1.8,
+            markersize=11,
+            label='UAV position'
+        ),
+
+        Line2D(
+            [0], [0],
+            color='#FF2020',
+            linewidth=3.5,
+            marker='>',
+            markersize=11,
+            label='Desired AoD / beam direction'
+        ),
+
+        Line2D(
+            [0], [0],
+            marker='*',
+            linestyle='None',
+            markerfacecolor='yellow',
+            markeredgecolor='black',
+            markersize=13,
+            label='AoD endpoint'
+        )
+    ]
+
+    #ax.legend(
+        #handles=legend_elements,
+        #loc='upper right',
+        #fontsize=12,
+        #frameon=True,
+        #framealpha=1.0
+    #)
+
+    # --------------------------------------------------------
+    # 10. AXES AND PRESENTATION
+    # --------------------------------------------------------
+
+    # Use the actual maximum radiation radius
+    LIMIT = max(np.max(R) * 1.15, 1e-6)
+
+    ax.set_xlim(-LIMIT, LIMIT)
+    ax.set_ylim(-LIMIT, LIMIT)
+    ax.set_zlim(-LIMIT, LIMIT)
+
+    ax.set_xlabel('X', labelpad=10, fontsize=17)
+    ax.set_ylabel('Y', labelpad=10, fontsize=17)
+    ax.set_zlabel('Z', labelpad=10, fontsize=17)
+
+    ax.set_title(
+        rf'3D UAV LP Beamforming, $\dot{{N}}={N}$',
+        fontsize=19,
+        pad=18
+    )
+
+    ax.set_box_aspect((1, 1, 1))
+
+    ax.view_init(
+        elev=25,
+        azim=-55
+    )
+
+    ax.tick_params(axis='both', labelsize=12)
+
+    plt.tight_layout()
+
+    # --------------------------------------------------------
+    # 11. SAVE FIGURE
+    # --------------------------------------------------------
+
+    plt.savefig(
+        f'3D_Radiation_Pattern_Unnormalized_N{N}.png',
+        dpi=600,
+        bbox_inches='tight'
+    )
+
+    plt.show()
+# ============================================================
+# 11. 2D PLOT 1: NORMALIZED BEAM RESPONSE
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    response = np.abs(RESULTS[N]['B_2D'])
+
+    response_normalized = response / max(
+        np.max(response), EPS
+    )
+
+    response_db = 20 * np.log10(
+        np.maximum(response_normalized, EPS)
+    )
+
+    plt.plot(
+        PHI,
+        response_db,
+        linewidth=1.8,
+        label=rf'$\dot{{N}}={N}$'
+    )
+
+plt.axvline(
+    PHI_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5,
+    label='Fixed AoD'
+)
+
+plt.xlabel('Azimuth Angle (degrees)')
+plt.ylabel('Normalized Beam Response (dB)')
+
+plt.xlim(-90, 90)
+plt.ylim(-100, 2)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+
+plt.legend(
+    ncol=6,
+    loc='lower center',
+    bbox_to_anchor=(0.5, 1.02)
+)
+
+plt.tight_layout()
+
+plt.savefig(
+    '01_2D_Beam_Response.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+plt.close()
+
+# ============================================================
+# 12. 2D PLOT 2: BEAM POWER
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    power = (
+        PTX * RESULTS[N]['POWER_2D'] / NT
+    )
+
+    power_db = 10 * np.log10(
+        np.maximum(power, EPS)
+    )
+
+    plt.plot(
+        PHI,
+        power_db,
+        linewidth=1.8,
+        label=rf'$\dot{{N}}={N}$'
+    )
+
+plt.axvline(
+    PHI_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5
+)
+
+plt.xlabel('Azimuth Angle (degrees)')
+plt.ylabel('Directional Power (dBW)')
+
+plt.xlim(-90, 90)
+plt.ylim(-100, 10)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+
+plt.legend(
+    ncol=3,
+    loc='lower center',
+    bbox_to_anchor=(0.5, 1.02)
+)
+
+plt.tight_layout()
+
+plt.savefig(
+    '02_2D_Beam_Power.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+plt.close()
+
+# ============================================================
+# 13. 2D PLOT 3: NORMALIZED RADIATION INTENSITY
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    intensity = RESULTS[N]['POWER_2D']
+
+    intensity_normalized = intensity / max(
+        np.max(intensity), EPS
+    )
+
+    intensity_db = 10 * np.log10(
+        np.maximum(intensity_normalized, EPS)
+    )
+
+    plt.plot(
+        PHI,
+        intensity_db,
+        linewidth=1.8,
+        label=rf'$\dot{{N}}={N}$'
+    )
+
+plt.axvline(
+    PHI_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5
+)
+
+plt.xlabel('Azimuth Angle (degrees)')
+plt.ylabel('Normalized Radiation Intensity (dB)')
+
+plt.xlim(-90, 90)
+plt.ylim(-100, 2)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+
+plt.legend(
+    ncol=3,
+    loc='lower center',
+    bbox_to_anchor=(0.5, 1.02)
+)
+
+plt.tight_layout()
+
+plt.savefig(
+    '03_2D_Beam_Intensity.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+plt.close()
+
+fig, ax = plt.subplots(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    # LP-derived weights
+    W_LP = get_weights(N)
+
+    # Exact steering-vector weights
+    W_EXACT = A_EXACT_TARGET / np.linalg.norm(A_EXACT_TARGET)
+
+    # Evaluate both using the exact array response
+    B_LP = array_response(U_2D, W_LP)
+    B_EXACT = array_response(U_2D, W_EXACT)
+
+    # Normalize response magnitudes
+    R_LP = np.abs(B_LP)
+    R_EXACT = np.abs(B_EXACT)
+
+    R_LP /= max(np.max(R_LP), EPS)
+    R_EXACT /= max(np.max(R_EXACT), EPS)
+
+    ax.plot(
+        PHI,
+        R_LP,
+        linewidth=2,
+        label=f'LP order N={N}'
+    )
+
+ax.plot(
+    PHI,
+    R_EXACT,
+    '--',
+    linewidth=2,
+    label='Exact steering vector'
+)
+
+ax.set_xlabel('Azimuth Angle (degrees)')
+ax.set_ylabel('Normalized Beam Response')
+
+ax.grid(True, linestyle='--', alpha=0.45)
+ax.legend()
+
+plt.tight_layout()
+plt.show()
+plt.close(fig)
+
+# ============================================================
+# 11. 2D PLOT 1: BEAM RESPONSE
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    response = np.abs(RESULTS[N]['B_2D'])
+
+    response_db = 20 * np.log10(
+        np.maximum(response / NT, EPS)
+    )
+
+    plt.plot(
+        PHI,
+        response_db,
+        linewidth=1.8,
+        label=rf'$\dot{{N}}={N}$'
+    )
+
+plt.axvline(
+    PHI_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5,
+    label='Fixed AoD'
+)
+
+plt.xlabel('Azimuth Angle (degrees)')
+plt.ylabel('Normalized Beam Response (dB)')
+
+plt.xlim(-90, 90)
+plt.ylim(-50, 2)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+plt.legend(ncol=4, loc='lower center', bbox_to_anchor=(0.5, 1.02))
+plt.tight_layout()
+
+plt.savefig(
+    '01_2D_Beam_Response.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+
+
+# ============================================================
+# 12. 2D PLOT 2: BEAM POWER
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    power = (
+        PTX * RESULTS[N]['POWER_2D'] / NT
+    )
+
+    power_db = 10 * np.log10(
+        np.maximum(power, EPS)
+    )
+
+    plt.plot(
+        PHI,
+        power_db,
+        linewidth=1.8,
+        label=rf'$\dot{{N}}={N}$'
+    )
+
+plt.axvline(
+    PHI_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5
+)
+
+plt.xlabel('Azimuth Angle (degrees)')
+plt.ylabel('Directional Power Pattern (dBW)')
+
+plt.xlim(-90, 90)
+plt.ylim(-50, 10)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+plt.legend(ncol=3, loc='lower center', bbox_to_anchor=(0.5, 1.02))
+plt.tight_layout()
+
+plt.savefig(
+    '02_2D_Beam_Power.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+
+
+# ============================================================
+# 13. 2D PLOT 3: BEAM INTENSITY
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    intensity = RESULTS[N]['POWER_2D']
+
+    intensity = intensity / max(
+        np.max(intensity), EPS
+    )
+
+    intensity_db = 10 * np.log10(
+        np.maximum(intensity, EPS)
+    )
+
+    plt.plot(
+        PHI,
+        intensity_db,
+        linewidth=1.8,
+        label=rf'$\dot{{N}}={N}$'
+    )
+
+plt.axvline(
+    PHI_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5
+)
+
+plt.xlabel('Azimuth Angle (degrees)')
+plt.ylabel('Normalized Radiation Intensity (dB)')
+
+plt.xlim(-90, 90)
+plt.ylim(-50, 2)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+plt.legend(ncol=3, loc='lower center', bbox_to_anchor=(0.5, 1.02))
+plt.tight_layout()
+
+plt.savefig(
+    '03_2D_Beam_Intensity.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+
+# ============================================================
+# 14. 3D SPATIAL RADIATION PATTERNS
+# ============================================================
+
+for N in DISPLAY_ORDERS:
+
+    intensity = RESULTS[N]['INTENSITY_3D']
+
+    R = np.sqrt(intensity)
+
+    PHI_RAD = np.deg2rad(PHI_GRID)
+    EL_RAD = np.deg2rad(EL_GRID)
+
+    #X_SURF = R * np.cos(EL_RAD) * np.cos(PHI_RAD)
+    #Y_SURF = R * np.cos(EL_RAD) * np.sin(PHI_RAD)
+    #Z_SURF = R * np.sin(EL_RAD)
+    X_SURF = R * np.cos(EL_RAD) * np.sin(PHI_RAD)
+    Y_SURF = R * np.cos(EL_RAD) * np.cos(PHI_RAD)
+    Z_SURF = R * np.sin(EL_RAD)
+
+    fig = plt.figure(figsize=(9, 7))
+
+    ax = fig.add_subplot(
+        111, projection='3d'
+    )
+
+    surf = ax.plot_surface(
+        X_SURF,
+        Y_SURF,
+        Z_SURF,
+        cmap='jet',
+        linewidth=0,
+        antialiased=True,
+        alpha=0.9
+    )
+
+    # Colorbar: interpret the surface colors as normalized radiation intensity
+    cbar = fig.colorbar(
+        surf,
+        ax=ax,
+        shrink=0.65,
+        aspect=20,
+        pad=0.1
+    )
+
+    cbar.set_label(
+        'Normalized Radiation Intensity',
+        fontsize=19
+    )
+
+    ax.set_xlabel('X')
+    ax.set_ylabel('Y')
+    ax.set_zlabel('Z')
+
+    ax.set_title(
+        rf'3D UAV LP Beamforming, $\dot{{N}}={N}$'
+    )
+
+    ax.set_box_aspect((1, 1, 1))
+
+    plt.tight_layout()
+
+    plt.savefig(
+        f'3D_Radiation_Pattern_N{N}.png',
+        dpi=600,
+        bbox_inches='tight'
+    )
+
+    plt.show()
+
+
+
+
+# ============================================================
+# 14. 3D SPATIAL RADIATION PATTERNS
+# ============================================================
+
+from matplotlib.lines import Line2D
+from matplotlib.colors import Normalize
+from matplotlib.cm import ScalarMappable
+
+for N in DISPLAY_ORDERS:
+
+    # --------------------------------------------------------
+    # 1. NORMALIZED RADIATION INTENSITY
+    # --------------------------------------------------------
+
+    intensity = RESULTS[N]['INTENSITY_3D']
+
+    intensity = np.clip(intensity, 0.0, 1.0)
+
+    # Radial distance represents square root of intensity
+    R = np.sqrt(intensity)
+
+    PHI_RAD = np.deg2rad(PHI_GRID)
+    EL_RAD = np.deg2rad(EL_GRID)
+
+    # --------------------------------------------------------
+    # 2. SPHERICAL RADIATION SURFACE
+    # Consistent with direction_cosine():
+    # u = cos(el) * sin(phi)
+    # --------------------------------------------------------
+
+    X_SURF = R * np.cos(EL_RAD) * np.sin(PHI_RAD)
+    Y_SURF = R * np.cos(EL_RAD) * np.cos(PHI_RAD)
+    Z_SURF = R * np.sin(EL_RAD)
+
+    # --------------------------------------------------------
+    # 3. COLOR REPRESENTS NORMALIZED INTENSITY
+    # --------------------------------------------------------
+
+    cmap = plt.cm.jet
+    norm = Normalize(vmin=0.0, vmax=1.0)
+
+    FACE_COLORS = cmap(norm(intensity))
+
+    fig = plt.figure(figsize=(10, 8))
+
+    ax = fig.add_subplot(111, projection='3d')
+
+    surf = ax.plot_surface(
+        X_SURF,
+        Y_SURF,
+        Z_SURF,
+        facecolors=FACE_COLORS,
+        rcount=intensity.shape[0],
+        ccount=intensity.shape[1],
+        linewidth=0,
+        antialiased=True,
+        shade=False,
+        alpha=0.95
+    )
+
+    # --------------------------------------------------------
+    # 4. COLORBAR
+    # --------------------------------------------------------
+
+    sm = ScalarMappable(norm=norm, cmap=cmap)
+    sm.set_array([])
+
+    cbar = fig.colorbar(
+        sm,
+        ax=ax,
+        shrink=0.68,
+        aspect=22,
+        pad=0.10
+    )
+
+    cbar.set_label(
+        'Normalized Radiation Intensity',
+        fontsize=18
+    )
+
+    cbar.ax.tick_params(labelsize=14)
+
+    # --------------------------------------------------------
+    # 5. DESIRED AoD COORDINATES
+    # --------------------------------------------------------
+
+    phi_rad = np.deg2rad(PHI_0)
+    el_rad = np.deg2rad(EL_0)
+
+    # Find the grid point corresponding to the desired AoD
+    phi_idx = np.argmin(np.abs(PHI_3D - PHI_0))
+    el_idx = np.argmin(np.abs(EL_3D - EL_0))
+
+    # Actual normalized intensity at the desired AoD
+    target_intensity = intensity[el_idx, phi_idx]
+
+    # Radial position of the AoD on the radiation surface
+    target_radius = np.sqrt(target_intensity)
+
+    # Direction-cosine-consistent Cartesian coordinates
+    dir_x = np.cos(el_rad) * np.sin(phi_rad)
+    dir_y = np.cos(el_rad) * np.cos(phi_rad)
+    dir_z = np.sin(el_rad)
+
+    # Exact AoD point on the radiation surface
+    x_aod = target_radius * dir_x
+    y_aod = target_radius * dir_y
+    z_aod = target_radius * dir_z
+
+    # --------------------------------------------------------
+    # 6. UAV POSITION: ORIGIN
+    # --------------------------------------------------------
+
+    ax.scatter(
+        0, 0, 0,
+        color='white',
+        edgecolor='black',
+        marker='o',
+        s=115,
+        linewidth=2.0,
+        depthshade=False,
+        zorder=20
+    )
+
+    # --------------------------------------------------------
+    # 7. BEAM DIRECTION: UAV TO AoD
+    # --------------------------------------------------------
+
+    ax.quiver(
+        0, 0, 0,
+        x_aod, y_aod, z_aod,
+        color='black',
+        linewidth=3.0,
+        arrow_length_ratio=0.16,
+        pivot='tail',
+        normalize=False
+    )
+
+    # --------------------------------------------------------
+    # 8. AoD MARKER: EXACT ARROW ENDPOINT
+    # --------------------------------------------------------
+
+    ax.scatter(
+        x_aod, y_aod, z_aod,
+        color='white',
+        edgecolor='black',
+        marker='o',
+        s=105,
+        linewidth=2.0,
+        depthshade=False,
+        zorder=25
+    )
+
+    # --------------------------------------------------------
+    # 9. LEGEND: ONLY UAV POSITION AND AoD DIRECTION
+    # --------------------------------------------------------
+
+    legend_elements = [
+
+        Line2D(
+            [0], [0],
+            marker='o',
+            linestyle='None',
+            markerfacecolor='white',
+            markeredgecolor='black',
+            markeredgewidth=1.8,
+            markersize=9,
+            label='UAV position'
+        ),
+
+        Line2D(
+            [0, 1], [0, 0],
+            color='black',
+            linewidth=2.8,
+            marker='>',
+            markevery=[1],
+            markersize=8,
+            label='Desired AoD / beam direction'
+        )
+    ]
+
+    ax.legend(
+        handles=legend_elements,
+        loc='upper right',
+        fontsize=12,
+        frameon=True
+    )
+
+    # --------------------------------------------------------
+    # 10. AXES AND PRESENTATION
+    # --------------------------------------------------------
+
+    LIMIT = 1.15
+
+    ax.set_xlim(-LIMIT, LIMIT)
+    ax.set_ylim(-LIMIT, LIMIT)
+    ax.set_zlim(-LIMIT, LIMIT)
+
+    ax.set_xlabel('X', labelpad=10, fontsize=17)
+    ax.set_ylabel('Y', labelpad=10, fontsize=17)
+    ax.set_zlabel('Z', labelpad=10, fontsize=17)
+
+    ax.set_title(
+        rf'3D UAV LP Beamforming, $\dot{{N}}={N}$',
+        fontsize=19,
+        pad=18
+    )
+
+    ax.set_box_aspect((1, 1, 1))
+
+    ax.view_init(
+        elev=25,
+        azim=-55
+    )
+
+    ax.tick_params(axis='both', labelsize=12)
+
+    plt.tight_layout()
+
+    # --------------------------------------------------------
+    # 11. SAVE FIGURE
+    # --------------------------------------------------------
+
+    plt.savefig(
+        f'3D_Radiation_Pattern_N{N}.png',
+        dpi=600,
+        bbox_inches='tight'
+    )
+
+    plt.show()
+
+
+
+
+
+# ============================================================
+# DIAGNOSTIC: IDENTIFY VALUES BELOW -50 dB
+# ============================================================
+
+for N in DISPLAY_ORDERS:
+
+    response = np.abs(RESULTS[N]['B_2D'])
+
+    response_db = 20 * np.log10(
+        np.maximum(response / NT, EPS)
+    )
+
+    power_db = 10 * np.log10(
+        np.maximum(
+            PTX * RESULTS[N]['POWER_2D'] / NT,
+            EPS
+        )
+    )
+
+    intensity = RESULTS[N]['POWER_2D']
+
+    intensity /= max(np.max(intensity), EPS)
+
+    intensity_db = 10 * np.log10(
+        np.maximum(intensity, EPS)
+    )
+
+    print(f"\nLP ORDER N = {N}")
+    print("-" * 45)
+
+    for name, values in [
+        ('Beam response', response_db),
+        ('Beam power', power_db),
+        ('Beam intensity', intensity_db)
+    ]:
+
+        print(f"\n{name}")
+        print(f"Minimum: {np.min(values):.3f} dB")
+        print(f"Maximum: {np.max(values):.3f} dB")
+        print(f"Samples below -50 dB: {np.sum(values < -50)}")
+# ============================================================
+# DIAGNOSTIC: LP WEIGHTS VS EXACT STEERING WEIGHTS
+# ============================================================
+
+# ============================================================
+# 11. 2D PLOT 1: NORMALIZED BEAM RESPONSE
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    response = np.abs(RESULTS[N]['B_2D'])
+
+    response_normalized = response / max(
+        np.max(response), EPS
+    )
+
+    response_db = 20 * np.log10(
+        np.maximum(response_normalized, EPS)
+    )
+
+    plt.plot(
+        PHI,
+        response_db,
+        linewidth=1.8,
+        label=rf'$\dot{{N}}={N}$'
+    )
+
+plt.axvline(
+    PHI_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5,
+    label='Fixed AoD'
+)
+
+plt.xlabel('Azimuth Angle (degrees)')
+plt.ylabel('Normalized Beam Response (dB)')
+
+plt.xlim(-90, 90)
+plt.ylim(-100, 2)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+
+plt.legend(
+    ncol=3,
+    loc='lower center',
+    bbox_to_anchor=(0.5, 1.02)
+)
+
+plt.tight_layout()
+
+plt.savefig(
+    '01_2D_Beam_Response.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+plt.close()
+
+# ============================================================
+# 12. 2D PLOT 2: BEAM POWER
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    power = (
+        PTX * RESULTS[N]['POWER_2D'] / NT
+    )
+
+    power_db = 10 * np.log10(
+        np.maximum(power, EPS)
+    )
+
+    plt.plot(
+        PHI,
+        power_db,
+        linewidth=1.8,
+        label=rf'$\dot{{N}}={N}$'
+    )
+
+plt.axvline(
+    PHI_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5
+)
+
+plt.xlabel('Azimuth Angle (degrees)')
+plt.ylabel('Directional Power (dBW)')
+
+plt.xlim(-90, 90)
+plt.ylim(-100, 10)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+
+plt.legend(
+    ncol=3,
+    loc='lower center',
+    bbox_to_anchor=(0.5, 1.02)
+)
+
+plt.tight_layout()
+
+plt.savefig(
+    '02_2D_Beam_Power.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+plt.close()
+
+# ============================================================
+# 13. 2D PLOT 3: NORMALIZED RADIATION INTENSITY
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    intensity = RESULTS[N]['POWER_2D']
+
+    intensity_normalized = intensity / max(
+        np.max(intensity), EPS
+    )
+
+    intensity_db = 10 * np.log10(
+        np.maximum(intensity_normalized, EPS)
+    )
+
+    plt.plot(
+        PHI,
+        intensity_db,
+        linewidth=1.8,
+        label=rf'$\dot{{N}}={N}$'
+    )
+
+plt.axvline(
+    PHI_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5
+)
+
+plt.xlabel('Azimuth Angle (degrees)')
+plt.ylabel('Normalized Radiation Intensity (dB)')
+
+plt.xlim(-90, 90)
+plt.ylim(-100, 2)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+
+plt.legend(
+    ncol=3,
+    loc='lower center',
+    bbox_to_anchor=(0.5, 1.02)
+)
+
+plt.tight_layout()
+
+plt.savefig(
+    '03_2D_Beam_Intensity.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+plt.close()
+
+fig, ax = plt.subplots(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    # LP-derived weights
+    W_LP = get_weights(N)
+
+    # Exact steering-vector weights
+    W_EXACT = A_EXACT_TARGET / np.linalg.norm(A_EXACT_TARGET)
+
+    # Evaluate both using the exact array response
+    B_LP = array_response(U_2D, W_LP)
+    B_EXACT = array_response(U_2D, W_EXACT)
+
+    # Normalize response magnitudes
+    R_LP = np.abs(B_LP)
+    R_EXACT = np.abs(B_EXACT)
+
+    R_LP /= max(np.max(R_LP), EPS)
+    R_EXACT /= max(np.max(R_EXACT), EPS)
+
+    ax.plot(
+        PHI,
+        R_LP,
+        linewidth=2,
+        label=f'LP order N={N}'
+    )
+
+ax.plot(
+    PHI,
+    R_EXACT,
+    '--',
+    linewidth=2,
+    label='Exact steering vector'
+)
+
+ax.set_xlabel('Azimuth Angle (degrees)')
+ax.set_ylabel('Normalized Beam Response')
+
+ax.grid(True, linestyle='--', alpha=0.45)
+ax.legend()
+
+plt.tight_layout()
+plt.show()
+plt.close(fig)
+
+# ============================================================
+# 11. 2D PLOT 1: BEAM RESPONSE
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    response = np.abs(RESULTS[N]['B_2D'])
+
+    response_db = 20 * np.log10(
+        np.maximum(response / NT, EPS)
+    )
+
+    plt.plot(
+        PHI,
+        response_db,
+        linewidth=1.8,
+        label=rf'$\dot{{N}}={N}$'
+    )
+
+plt.axvline(
+    PHI_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5,
+    label='Fixed AoD'
+)
+
+plt.xlabel('Azimuth Angle (degrees)')
+plt.ylabel('Normalized Beam Response (dB)')
+
+plt.xlim(-90, 90)
+plt.ylim(-50, 2)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+plt.legend(ncol=4, loc='lower center', bbox_to_anchor=(0.5, 1.02))
+plt.tight_layout()
+
+plt.savefig(
+    '01_2D_Beam_Response.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+
+
+# ============================================================
+# 12. 2D PLOT 2: BEAM POWER
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    power = (
+        PTX * RESULTS[N]['POWER_2D'] / NT
+    )
+
+    power_db = 10 * np.log10(
+        np.maximum(power, EPS)
+    )
+
+    plt.plot(
+        PHI,
+        power_db,
+        linewidth=1.8,
+        label=rf'$\dot{{N}}={N}$'
+    )
+
+plt.axvline(
+    PHI_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5
+)
+
+plt.xlabel('Azimuth Angle (degrees)')
+plt.ylabel('Directional Power Pattern (dBW)')
+
+plt.xlim(-90, 90)
+plt.ylim(-50, 10)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+plt.legend(ncol=3, loc='lower center', bbox_to_anchor=(0.5, 1.02))
+plt.tight_layout()
+
+plt.savefig(
+    '02_2D_Beam_Power.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+
+
+# ============================================================
+# 13. 2D PLOT 3: BEAM INTENSITY
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for N in DISPLAY_ORDERS:
+
+    intensity = RESULTS[N]['POWER_2D']
+
+    intensity = intensity / max(
+        np.max(intensity), EPS
+    )
+
+    intensity_db = 10 * np.log10(
+        np.maximum(intensity, EPS)
+    )
+
+    plt.plot(
+        PHI,
+        intensity_db,
+        linewidth=1.8,
+        label=rf'$\dot{{N}}={N}$'
+    )
+
+plt.axvline(
+    PHI_0,
+    color='black',
+    linestyle='--',
+    linewidth=1.5
+)
+
+plt.xlabel('Azimuth Angle (degrees)')
+plt.ylabel('Normalized Radiation Intensity (dB)')
+
+plt.xlim(-90, 90)
+plt.ylim(-50, 2)
+
+plt.grid(True, linestyle='--', alpha=0.45)
+plt.legend(ncol=3, loc='lower center', bbox_to_anchor=(0.5, 1.02))
+plt.tight_layout()
+
+plt.savefig(
+    '03_2D_Beam_Intensity.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+
+# ============================================================
+# 14. 3D SPATIAL RADIATION PATTERNS
+# ============================================================
+
+for N in DISPLAY_ORDERS:
+
+    intensity = RESULTS[N]['INTENSITY_3D']
+
+    R = np.sqrt(intensity)
+
+    PHI_RAD = np.deg2rad(PHI_GRID)
+    EL_RAD = np.deg2rad(EL_GRID)
+
+    #X_SURF = R * np.cos(EL_RAD) * np.cos(PHI_RAD)
+    #Y_SURF = R * np.cos(EL_RAD) * np.sin(PHI_RAD)
+    #Z_SURF = R * np.sin(EL_RAD)
+    X_SURF = R * np.cos(EL_RAD) * np.sin(PHI_RAD)
+    Y_SURF = R * np.cos(EL_RAD) * np.cos(PHI_RAD)
+    Z_SURF = R * np.sin(EL_RAD)
+
+    fig = plt.figure(figsize=(9, 7))
+
+    ax = fig.add_subplot(
+        111, projection='3d'
+    )
+
+    surf = ax.plot_surface(
+        X_SURF,
+        Y_SURF,
+        Z_SURF,
+        cmap='jet',
+        linewidth=0,
+        antialiased=True,
+        alpha=0.9
+    )
+
+    # Colorbar: interpret the surface colors as normalized radiation intensity
+    cbar = fig.colorbar(
+        surf,
+        ax=ax,
+        shrink=0.65,
+        aspect=20,
+        pad=0.1
+    )
+
+    cbar.set_label(
+        'Normalized Radiation Intensity',
+        fontsize=19
+    )
+
+    ax.set_xlabel('X')
+    ax.set_ylabel('Y')
+    ax.set_zlabel('Z')
+
+    ax.set_title(
+        rf'3D UAV LP Beamforming, $\dot{{N}}={N}$'
+    )
+
+    ax.set_box_aspect((1, 1, 1))
+
+    plt.tight_layout()
+
+    plt.savefig(
+        f'3D_Radiation_Pattern_N{N}.png',
+        dpi=600,
+        bbox_inches='tight'
+    )
+
+    plt.show()
+
+
+# ============================================================
+# 14. IMPROVED 3D SPATIAL RADIATION PATTERNS WITH AoD MARKER
+# ============================================================
+
+for N in DISPLAY_ORDERS:
+
+    intensity = RESULTS[N]['INTENSITY_3D']
+
+    R = np.sqrt(intensity)
+
+    PHI_RAD = np.deg2rad(PHI_GRID)
+    EL_RAD = np.deg2rad(EL_GRID)
+
+    # --------------------------------------------------------
+    # 3D SPHERICAL-TO-CARTESIAN TRANSFORMATION
+    # --------------------------------------------------------
+
+    X_SURF = R * np.cos(EL_RAD) * np.cos(PHI_RAD)
+    Y_SURF = R * np.cos(EL_RAD) * np.sin(PHI_RAD)
+    Z_SURF = R * np.sin(EL_RAD)
+
+    fig = plt.figure(figsize=(11, 9))
+
+    ax = fig.add_subplot(111, projection='3d')
+
+    # --------------------------------------------------------
+    # RADIATION SURFACE
+    # --------------------------------------------------------
+
+    surf = ax.plot_surface(
+        X_SURF,
+        Y_SURF,
+        Z_SURF,
+        cmap='jet',
+        linewidth=0,
+        antialiased=True,
+        alpha=0.88,
+        rstride=1,
+        cstride=1
+    )
+
+    # --------------------------------------------------------
+    # COLOUR BAR: NORMALIZED RADIATION INTENSITY
+    # --------------------------------------------------------
+
+    cbar = fig.colorbar(
+        surf,
+        ax=ax,
+        shrink=0.68,
+        aspect=22,
+        pad=0.10
+    )
+
+    cbar.set_label(
+        'Normalized Radiation Intensity',
+        fontsize=19,
+        labelpad=15
+    )
+
+    cbar.ax.tick_params(labelsize=15)
+
+    # --------------------------------------------------------
+    # IDENTIFY THE EXACT DESIRED AoD POSITION
+    # --------------------------------------------------------
+
+    phi_idx = np.argmin(np.abs(PHI_3D - PHI_0))
+    el_idx = np.argmin(np.abs(EL_3D - EL_0))
+
+    # Radiation radius at the desired departure direction
+    R_TARGET = R[el_idx, phi_idx]
+
+    phi_rad = np.deg2rad(PHI_0)
+    el_rad = np.deg2rad(EL_0)
+
+    # Cartesian coordinates of the desired AoD
+    X_TARGET = R_TARGET * np.cos(el_rad) * np.cos(phi_rad)
+    Y_TARGET = R_TARGET * np.cos(el_rad) * np.sin(phi_rad)
+    Z_TARGET = R_TARGET * np.sin(el_rad)
+
+    # --------------------------------------------------------
+    # AoD DIRECTION: RADIAL LINE FROM THE ORIGIN
+    # --------------------------------------------------------
+
+    ax.plot(
+        [0, X_TARGET],
+        [0, Y_TARGET],
+        [0, Z_TARGET],
+        color='black',
+        linestyle='--',
+        linewidth=3,
+        label='Desired AoD direction',
+        zorder=10
+    )
+
+    # Desired AoD position on the radiation surface
+    ax.scatter(
+        X_TARGET,
+        Y_TARGET,
+        Z_TARGET,
+        color='white',
+        edgecolors='black',
+        linewidths=2,
+        s=150,
+        marker='o',
+        label='Desired AoD position',
+        depthshade=False,
+        zorder=15
+    )
+
+    # --------------------------------------------------------
+    # AZIMUTH ANGLE ARC ON THE XY PLANE
+    # --------------------------------------------------------
+
+    ARC_RADIUS = 0.28
+
+    ARC_PHI = np.linspace(
+        0,
+        phi_rad,
+        100
+    )
+
+    ARC_X = ARC_RADIUS * np.cos(ARC_PHI)
+    ARC_Y = ARC_RADIUS * np.sin(ARC_PHI)
+    ARC_Z = np.zeros_like(ARC_PHI)
+
+    ax.plot(
+        ARC_X,
+        ARC_Y,
+        ARC_Z,
+        color='orange',
+        linewidth=3.5,
+        label='Azimuth AoD angle',
+        zorder=12
+    )
+
+    # Reference line along the positive X-axis
+    ax.plot(
+        [0, ARC_RADIUS],
+        [0, 0],
+        [0, 0],
+        color='black',
+        linestyle=':',
+        linewidth=1.5,
+        alpha=0.8
+    )
+
+    # --------------------------------------------------------
+    # ELEVATION PROJECTION (GENERALIZED FOR NONZERO ELEVATION)
+    # --------------------------------------------------------
+
+    X_PROJ = R_TARGET * np.cos(el_rad) * np.cos(phi_rad)
+    Y_PROJ = R_TARGET * np.cos(el_rad) * np.sin(phi_rad)
+
+    ax.plot(
+        [X_PROJ, X_TARGET],
+        [Y_PROJ, Y_TARGET],
+        [0, Z_TARGET],
+        color='purple',
+        linestyle=':',
+        linewidth=2
+    )
+
+    # --------------------------------------------------------
+    # AoD ANGLE ANNOTATION
+    # --------------------------------------------------------
+
+    ax.text(
+        ARC_RADIUS * np.cos(phi_rad / 2),
+        ARC_RADIUS * np.sin(phi_rad / 2),
+        0.08,
+        rf'$\phi_0={PHI_0:.1f}^\circ$',
+        color='darkorange',
+        fontsize=17,
+        fontweight='bold'
+    )
+
+    ax.text(
+        X_TARGET + 0.08,
+        Y_TARGET + 0.08,
+        Z_TARGET + 0.08,
+        rf'AoD $(\phi_0, EL_0)$' + '\n'
+        + rf'$=({PHI_0:.1f}^\circ,{EL_0:.1f}^\circ)$',
+        color='black',
+        fontsize=15,
+        fontweight='bold'
+    )
+
+    # --------------------------------------------------------
+    # 3D GRAPH FORMATTING
+    # --------------------------------------------------------
+
+    ax.set_xlabel(
+        'Normalized X',
+        fontsize=18,
+        labelpad=12
+    )
+
+    ax.set_ylabel(
+        'Normalized Y',
+        fontsize=18,
+        labelpad=12
+    )
+
+    ax.set_zlabel(
+        'Normalized Z',
+        fontsize=18,
+        labelpad=12
+    )
+
+    ax.set_title(
+        rf'3D UAV LP Beamforming, $\dot{{N}}={N}$',
+        fontsize=21,
+        pad=22
+    )
+
+    ax.set_box_aspect((1, 1, 1))
+
+    ax.set_xlim(-1.15, 1.15)
+    ax.set_ylim(-1.15, 1.15)
+    ax.set_zlim(-1.15, 1.15)
+
+    ax.tick_params(axis='both', labelsize=14)
+    ax.tick_params(axis='z', labelsize=14)
+
+    # Improved viewing perspective
+    ax.view_init(
+        elev=25,
+        azim=-55
+    )
+
+    ax.legend(
+        loc='upper left',
+        fontsize=13,
+        framealpha=0.95
+    )
+
+    ax.grid(True, linestyle='--', alpha=0.3)
+
+    plt.tight_layout()
+
+    plt.savefig(
+        f'3D_Radiation_Pattern_N{N}.png',
+        dpi=600,
+        bbox_inches='tight'
+    )
+
+    plt.show()
+    plt.close(fig)
+
+# ============================================================
+# 15. ANTENNA STATISTICS FROM 2D AZIMUTH CUT
+# ============================================================
+
+def calculate_antenna_statistics(N):
+
+    power = RESULTS[N]['POWER_2D']
+
+    power_db = 10 * np.log10(
+        np.maximum(power, EPS)
+    )
+
+    peak_idx = np.argmax(power)
+
+    peak_angle = PHI[peak_idx]
+    peak_gain = np.max(power)
+
+    peak_gain_db = 10 * np.log10(
+        max(peak_gain, EPS)
+    )
+
+    # Half-power beamwidth (HPBW)
+    threshold = peak_gain_db - 3
+
+    left = peak_idx
+    right = peak_idx
+
+    while left > 0 and power_db[left - 1] >= threshold:
+        left -= 1
+
+    while right < len(PHI) - 1 and power_db[right + 1] >= threshold:
+        right += 1
+
+    hpbw = PHI[right] - PHI[left]
+
+    # Peak sidelobe level (PSLL)
+    peaks, _ = find_peaks(power_db)
+
+    sidelobes = peaks[
+        (peaks < left) | (peaks > right)
+    ]
+
+    if len(sidelobes) > 0:
+        psll = (
+            np.max(power_db[sidelobes])
+            - peak_gain_db
+        )
+    else:
+        psll = np.nan
+
+    # Beam pointing error
+    pointing_error = abs(peak_angle - PHI_0)
+
+    return {
+        'N': N,
+        'Peak gain (dB)': peak_gain_db,
+        'HPBW (deg)': hpbw,
+        'PSLL (dB)': psll,
+        'Pointing error (deg)': pointing_error
+    }
+
+
+# ============================================================
+# 16. TRUNCATION ERROR CURVE
+# ============================================================
+
+ERRORS = [
+    RESULTS[N]['error']
+    for N in LP_ORDERS
+]
+
+fig = plt.figure(figsize=(9, 5.5))
+ax = fig.add_subplot(111)
+
+ax.semilogy(
+    LP_ORDERS,
+    ERRORS,
+    'o-',
+    linewidth=2,
+    markersize=6
+)
+
+ax.set_xlabel(r'LP Truncation Order ($\dot{N}$)')
+ax.set_ylabel('Relative Truncation Error')
+
+ax.set_xticks(
+    np.arange(0, N_MAX + 1, 2)
+)
+
+ax.grid(
+    True,
+    which='both',
+    linestyle='--',
+    alpha=0.45
+)
+
+plt.tight_layout()
+
+plt.savefig(
+    '04_Truncation_Error.png',
+    dpi=600,
+    bbox_inches='tight'
+)
+
+plt.show()
+plt.close(fig)
+
+
+# ============================================================
+# 17. INDIVIDUAL ANTENNA STATISTICS CURVES
+# ============================================================
+
+STATS = pd.DataFrame([
+    calculate_antenna_statistics(N)
+    for N in LP_ORDERS
+])
+
+METRICS = [
+    ('Peak gain (dB)', 'Peak Array Gain (dB)',
+     '05_Peak_Gain.png'),
+
+    ('HPBW (deg)', 'Half-Power Beamwidth (degrees)',
+     '06_HPBW.png'),
+
+    ('PSLL (dB)', 'Peak Sidelobe Level (dB)',
+     '07_PSLL.png'),
+
+    ('Pointing error (deg)', 'Beam Pointing Error (degrees)',
+     '08_Pointing_Error.png')
+]
+
+for column, ylabel, filename in METRICS:
+
+    fig = plt.figure(figsize=(9, 5.5))
+    ax = fig.add_subplot(111)
+
+    ax.plot(
+        STATS['N'],
+        STATS[column],
+        'o-',
+        linewidth=2,
+        markersize=6
+    )
+
+    ax.set_xlabel(r'LP Truncation Order ($\dot{N}$)')
+    ax.set_ylabel(ylabel)
+
+    ax.set_xticks(
+        np.arange(0, N_MAX + 1, 2)
+    )
+
+    ax.grid(
+        True,
+        linestyle='--',
+        alpha=0.45
+    )
+
+    plt.tight_layout()
+
+    plt.savefig(
+        filename,
+        dpi=600,
+        bbox_inches='tight'
+    )
+
+    plt.show()
+    plt.close(fig)
+
+
+# ============================================================
+# 18. INDIVIDUAL TARGET-DIRECTION METRIC CURVES
+# ============================================================
+
+METRIC_CURVES = pd.DataFrame({
+    r'$\dot{N}$': LP_ORDERS,
+
+    'Beam response': [
+        RESULTS[N]['response'] for N in LP_ORDERS
+    ],
+
+    'Beam power (W)': [
+        RESULTS[N]['power'] for N in LP_ORDERS
+    ],
+
+    'Beam intensity': [
+        RESULTS[N]['intensity'] for N in LP_ORDERS
+    ],
+
+    'Truncation error': ERRORS
+})
+
+TARGET_METRICS = [
+    ('Beam response', 'Beam Response Magnitude',
+     '09_Beam_Response.png'),
+
+    ('Beam power (W)', 'Beam Power (W)',
+     '10_Beam_Power.png'),
+
+    ('Beam intensity', 'Beam Intensity',
+     '11_Beam_Intensity.png')
+]
+
+for column, ylabel, filename in TARGET_METRICS:
+
+    fig = plt.figure(figsize=(9, 5.5))
+    ax = fig.add_subplot(111)
+
+    ax.plot(
+        LP_ORDERS,
+        METRIC_CURVES[column],
+        'o-',
+        linewidth=2,
+        markersize=6
+    )
+
+    ax.set_xlabel(r'LP Truncation Order ($\dot{N}$)')
+    ax.set_ylabel(ylabel)
+
+    ax.set_xticks(
+        np.arange(0, N_MAX + 1, 2)
+    )
+
+    ax.grid(
+        True,
+        linestyle='--',
+        alpha=0.45
+    )
+
+    plt.tight_layout()
+
+    plt.savefig(
+        filename,
+        dpi=600,
+        bbox_inches='tight'
+    )
+
+    plt.show()
+    plt.close(fig)
+
+
+# ============================================================
+# 19. PRINT AND SAVE ALL PERFORMANCE METRICS
+# ============================================================
+
+FINAL = METRIC_CURVES.merge(
+    STATS,
+    left_on=r'$\dot{N}$',
+    right_on='N',
+    how='inner'
+)
+
+# Remove duplicate truncation-order column
+FINAL.drop(
+    columns=['N'],
+    inplace=True
+)
+
+print("\n" + "=" * 60)
+print("FIXED UAV ANGLE OF DEPARTURE (AoD)")
+print("=" * 60)
+
+print(f"Azimuth AoD        : {PHI_0} degrees")
+print(f"Elevation AoD      : {EL_0} degrees")
+print(f"Number of antennas : {NT}")
+print(f"Transmit power     : {PTX} W")
+
+print("\n" + "=" * 60)
+print("COMPLETE LP ANTENNA PERFORMANCE")
+print("=" * 60)
+
+print(
+    FINAL.to_string(
+        index=False,
+        float_format=lambda x: f'{x:.8e}'
+    )
+)
+
+OUTPUT_FILE = 'UAV_LP_2D_3D_Performance.csv'
+
+FINAL.to_csv(
+    OUTPUT_FILE,
+    index=False
+)
+
+print("\n" + "=" * 60)
+print(f"Performance metrics saved to: {OUTPUT_FILE}")
+print("All plots and metrics generated successfully.")
+print("=" * 60)

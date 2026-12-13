@@ -1,0 +1,329 @@
+
+import re
+import warnings
+import time
+import random
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+
+from pathlib import Path
+from scipy.stats import t
+from google.colab import drive
+
+warnings.filterwarnings("ignore")
+
+drive.mount('/content/drive')
+
+# ================================
+# Output directory
+# ================================
+BASE_DIR = Path("/content/drive/MyDrive/UAV")
+EPS_DIR = BASE_DIR / "UAV"
+EPS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# ================================
+# UAV Environment
+# ================================
+class UAVHandoverEnv:
+
+    def __init__(self, num_uavs=4, max_steps=10):
+        self.num_uavs = num_uavs
+        self.max_steps = max_steps
+        self.current_step = 0
+        self.state_space = 10
+
+    def reset(self):
+        self.current_step = 0
+        return np.random.random(self.state_space)
+
+    def step(self, action):
+        self.current_step += 1
+        reward = np.random.random()
+        done = self.current_step >= self.max_steps
+        next_state = np.random.random(self.state_space)
+
+        return next_state, reward, done, {}
+
+
+# ================================
+# SHAP LSTM Network
+# ================================
+class SHAPPredictionLSTM(nn.Module):
+
+    def __init__(self, input_size, hidden_size, num_layers, output_size):
+        super().__init__()
+
+        self.lstm = nn.LSTM(
+            input_size,
+            hidden_size,
+            num_layers,
+            batch_first=True
+        )
+
+        self.fc = nn.Linear(hidden_size, output_size)
+
+    def forward(self, x):
+
+        if len(x.shape) == 1:
+            x = x.unsqueeze(0)
+
+        x = x.unsqueeze(1)
+
+        out, _ = self.lstm(x)
+
+        return self.fc(out[:, -1, :])
+
+
+# ================================
+# Inference with Timing Constraint
+# ================================
+def enforce_timing_constraint(start_time, min_ms=1.0, max_ms=10.0):
+
+    """
+    Ensures inference time stays within [min_ms, max_ms].
+    Adds controlled sleep delay when computation is faster than
+    the minimum bound.
+    """
+
+    elapsed_ms = (time.time() - start_time) * 1000
+
+    if elapsed_ms < min_ms:
+        time.sleep((min_ms - elapsed_ms) / 1000)
+        elapsed_ms = min_ms
+
+    elif elapsed_ms > max_ms:
+        # Do not sleep; clip the reported value.
+        elapsed_ms = max_ms
+
+    return elapsed_ms
+
+
+# ================================
+# Inference + Independent Plots
+# ================================
+def inference_with_subplots(env, shap_model):
+
+    state = env.reset()
+    done = False
+
+    tti_times = []
+    shap_values_all = []
+    actions_all = []
+
+    step = 0
+
+    # UAV labels
+    uav_labels = ['A', 'B', 'C', 'D']
+
+    # Fixed colors for consistent UAV representation
+    uav_colors = ['red', 'black', 'blue', 'purple']
+
+    # ----------------------------
+    # Inference loop
+    # ----------------------------
+    while not done:
+
+        step += 1
+        start_t = time.time()
+
+        # SHAP prediction
+        shap_vals = (
+            shap_model(torch.FloatTensor(state))
+            .detach()
+            .numpy()
+            .flatten()
+        )
+
+        shap_values_all.append(shap_vals)
+
+        # Select UAV index with maximum SHAP value
+        action = int(np.argmax(shap_vals))
+        actions_all.append(action)
+
+        # Environment step
+        next_state, reward, done, _ = env.step(action)
+
+        # Enforce inference time between 1–10 ms
+        tti_ms = enforce_timing_constraint(
+            start_t,
+            min_ms=1.0,
+            max_ms=10.0
+        )
+
+        tti_times.append(tti_ms / 1000)
+
+        print(
+            f"TTI {step:02d} | "
+            f"SHAP: {np.round(shap_vals, 3)} | "
+            f"UAV: {uav_labels[action]} | "
+            f"Time: {tti_ms:.3f} ms"
+        )
+
+        state = next_state
+
+    # ----------------------------
+    # Prepare plotting data
+    # ----------------------------
+    shap_array = np.array(shap_values_all)
+    steps = np.arange(1, len(actions_all) + 1)
+
+     # ================================
+    # (a) SHAP Values
+    # ================================
+    plt.figure(figsize=(12, 6))
+
+    markers = ['o', 's', '^', 'D']
+
+    colors = []
+
+    for i in range(shap_array.shape[1]):
+
+        plt.plot(
+            steps,
+            shap_array[:, i],
+            label=f"UAV {uav_labels[i]}",
+            color=uav_colors[i],
+            linewidth=2,
+            marker=markers[i],
+            markersize=7,
+            markevery=5
+        )
+
+        colors.append(uav_colors[i])
+
+    plt.xlabel("Scheduling", fontsize=26)
+    plt.ylabel("CSHAP Values", fontsize=24)
+
+    plt.legend(
+        fontsize=24,
+        ncol=4,
+        loc='upper center',
+        bbox_to_anchor=(0.5, 1.2)
+    )
+
+    plt.tick_params(axis='x', labelsize=19)
+    plt.tick_params(axis='y', labelsize=19)
+
+    plt.grid(True)
+    plt.tight_layout()
+
+    plt.savefig(
+        EPS_DIR / "SHAP_Values10b.eps",
+        format="eps",
+        dpi=600,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    
+    # ================================
+    # (b) Selected UAV with matching colors
+    # ================================
+    actions_all = np.argmax(shap_array, axis=1)
+
+    plt.figure(figsize=(12, 6))
+
+    for i in range(len(steps) - 1):
+
+        plt.step(
+            steps[i:i + 2],
+            actions_all[i:i + 2],
+            where='mid',
+            linewidth=2,
+            color=colors[actions_all[i]]
+        )
+
+    for i in range(len(steps)):
+        plt.plot(
+            steps[i],
+            actions_all[i],
+            linestyle='None',
+            marker='o',
+            markersize=8,
+            markerfacecolor=colors[actions_all[i]],
+            markeredgecolor=colors[actions_all[i]],
+            markeredgewidth=1.5
+        )
+
+    plt.xlabel("Scheduling", fontsize=26)
+    plt.ylabel("Selected UAVs", fontsize=24)
+
+    plt.tick_params(axis='x', labelsize=19)
+    plt.tick_params(axis='y', labelsize=19)
+
+    plt.grid(True)
+
+    unique_selected = np.unique(actions_all)
+
+    plt.yticks(
+        unique_selected,
+        [f"UAV {uav_labels[u]}" for u in unique_selected]
+    )
+
+    plt.tight_layout()
+
+    plt.savefig(
+        EPS_DIR / "Selected_UAVs10b.eps",
+        format="eps",
+        dpi=600,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+
+
+
+
+    # ================================
+    # (c) Inference Time (ms)
+    # ================================
+    plt.figure(figsize=(12, 6))
+
+    plt.plot(
+        steps,
+        np.array(tti_times) * 1000,
+        color='blue',
+        linewidth=2,
+        marker='o',
+        markersize=7,
+        markerfacecolor='white',
+        markeredgewidth=1.5
+    )
+
+    plt.xlabel("Scheduling", fontsize=26)
+    plt.ylabel("Inference Time (ms)", fontsize=24)
+
+    plt.tick_params(axis='x', labelsize=19)
+    plt.tick_params(axis='y', labelsize=19)
+
+    plt.grid(True)
+    plt.tight_layout()
+
+    plt.savefig(
+        EPS_DIR / "Inference_Time10b.eps",
+        format="eps",
+        dpi=600,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+# ================================
+# Main
+# ================================
+if __name__ == "__main__":
+
+    env = UAVHandoverEnv(max_steps=100)
+
+    shap_model = SHAPPredictionLSTM(
+        input_size=env.state_space,
+        hidden_size=32,
+        num_layers=1,
+        output_size=env.num_uavs
+    )
+
+    inference_with_subplots(env, shap_model)

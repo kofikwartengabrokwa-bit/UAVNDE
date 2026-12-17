@@ -1,0 +1,5688 @@
+
+# ============================================================
+# BLOCK 1: COMPLETE DATA INITIALIZATION, PREPROCESSING,
+#          LORAWAN EVENT EXTRACTION AND EXPERIMENT CONFIGURATION
+# ============================================================
+
+# ============================================================
+# 1. IMPORTS
+# ============================================================
+
+import os
+import re
+import copy
+import random
+import warnings
+import math
+import time
+import json
+
+from pathlib import Path
+from collections import deque
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from torch.distributions import Normal
+
+warnings.filterwarnings("ignore")
+
+
+# ============================================================
+# 2. GOOGLE DRIVE
+# ============================================================
+
+from google.colab import drive
+
+drive.mount("/content/drive")
+
+
+# ============================================================
+# 3. PROJECT PATHS
+# ============================================================
+
+BASE_DIR = Path("/content/drive/MyDrive/UAV/UAV")
+
+CSV_PATH = BASE_DIR / "LORAlog.csv"
+
+OUTPUT_DIR = BASE_DIR / "IDDPG_Complete_Experimental_Results6"
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+if not CSV_PATH.exists():
+    raise FileNotFoundError(
+        f"Dataset does not exist: {CSV_PATH}"
+    )
+
+print("=" * 70)
+print("PROJECT INITIALIZATION")
+print("=" * 70)
+
+print("Dataset:", CSV_PATH)
+print("Output directory:", OUTPUT_DIR)
+
+
+# ============================================================
+# 4. LOAD ORIGINAL DATASET
+# ============================================================
+
+raw_df = pd.read_csv(CSV_PATH)
+
+if raw_df.empty:
+    raise ValueError("The original dataset is empty.")
+
+raw_df.columns = raw_df.columns.astype(str).str.strip()
+
+# Compatibility variable for any existing code that references
+# original_df. Do not overwrite raw_df or original_df later.
+original_df = raw_df.copy()
+
+print("\nOriginal dataset loaded successfully.")
+print("Original dataset shape:", raw_df.shape)
+
+display(raw_df.head())
+
+
+# ============================================================
+# 5. VERIFY REQUIRED COLUMNS
+# ============================================================
+
+required_columns = [
+    "deduplication_id",
+    "time",
+    "dev_eui",
+    "dr",
+    "f_cnt",
+    "data",
+    "rx_info_snr",
+    "rx_info_rssi",
+    "rx_info_time",
+    "rx_info_channel",
+    "rx_info_gatewayId",
+    "tx_info_frequency",
+    "tx_info_modulation_bandwidth",
+    "tx_info_modulation_spreadingFactor",
+    "tx_info_modulation_codeRate"
+]
+
+missing_columns = [
+    col for col in required_columns
+    if col not in raw_df.columns
+]
+
+if missing_columns:
+    raise ValueError(
+        f"Missing required columns: {missing_columns}"
+    )
+
+print("\nRequired columns verified.")
+
+
+# ============================================================
+# 6. CREATE GATEWAY-LEVEL DATASET
+# ============================================================
+
+# Each row represents one gateway reception of an uplink.
+# Multiple gateways may receive the same LoRaWAN transmission.
+#
+# Therefore, do not deduplicate using deduplication_id alone.
+
+gateway_df = raw_df.copy()
+
+# Retain the original timestamp for auditing.
+gateway_df["time_original"] = gateway_df["time"].copy()
+
+
+# ============================================================
+# 7. ROBUST TIMESTAMP CONVERSION
+# ============================================================
+
+# Original timestamp example:
+# Thu Sep 11 2025 13:52:36 GMT+0000
+# (Coordinated Universal Time)
+
+time_clean = (
+    gateway_df["time"]
+    .astype(str)
+    .str.replace(
+        r"\s*\([^)]*\)\s*$",
+        "",
+        regex=True
+    )
+    .str.strip()
+)
+
+# Parse the original timestamp format.
+parsed_time = pd.to_datetime(
+    time_clean,
+    format="%a %b %d %Y %H:%M:%S GMT%z",
+    errors="coerce",
+    utc=True
+)
+
+# Fallback for any alternative timestamp formats.
+failed_mask = parsed_time.isna()
+
+if failed_mask.any():
+
+    fallback_time = pd.to_datetime(
+        time_clean.loc[failed_mask],
+        errors="coerce",
+        utc=True
+    )
+
+    parsed_time.loc[failed_mask] = fallback_time
+
+gateway_df["time"] = parsed_time
+
+print("\nTIMESTAMP VALIDATION")
+print("-" * 60)
+
+print("Total timestamps:", len(gateway_df))
+print("Successfully parsed:", gateway_df["time"].notna().sum())
+print("Failed timestamps:", gateway_df["time"].isna().sum())
+
+if gateway_df["time"].isna().any():
+
+    display(
+        gateway_df.loc[
+            gateway_df["time"].isna(),
+            ["time_original"]
+        ].head(10)
+    )
+
+    raise ValueError(
+        "Timestamp conversion failed. "
+        "Inspect the time_original column."
+    )
+
+
+# ============================================================
+# 8. NUMERICAL FEATURE CONVERSION
+# ============================================================
+
+numeric_columns = [
+    "dr",
+    "f_cnt",
+    "rx_info_snr",
+    "rx_info_rssi",
+    "rx_info_channel",
+    "rx_info_rfChain",
+    "rx_info_latitude",
+    "rx_info_longitude",
+    "rx_info_altitude",
+    "tx_info_frequency",
+    "tx_info_modulation_bandwidth",
+    "tx_info_modulation_spreadingFactor"
+]
+
+for col in numeric_columns:
+
+    if col in gateway_df.columns:
+
+        gateway_df[col] = pd.to_numeric(
+            gateway_df[col],
+            errors="coerce"
+        )
+
+
+# ============================================================
+# 9. PAYLOAD SIZE
+# ============================================================
+
+def calculate_payload_bytes(value):
+
+    if pd.isna(value):
+        return 0
+
+    hex_string = re.sub(
+        r"[^0-9a-fA-F]",
+        "",
+        str(value)
+    )
+
+    return len(hex_string) // 2
+
+
+gateway_df["payload_bytes"] = (
+    gateway_df["data"]
+    .apply(calculate_payload_bytes)
+)
+
+
+# ============================================================
+# 10. VALIDATE GATEWAY-LEVEL OBSERVATIONS
+# ============================================================
+
+# Remove only records without the essential identifiers,
+# timestamp, or gateway ID.
+#
+# Missing optional channel/RF-chain measurements are retained.
+
+gateway_df = gateway_df.dropna(
+    subset=[
+        "deduplication_id",
+        "dev_eui",
+        "time",
+        "rx_info_gatewayId"
+    ]
+).copy()
+
+gateway_df = gateway_df.reset_index(drop=True)
+
+if gateway_df.empty:
+    raise ValueError(
+        "No valid gateway-level observations remain."
+    )
+
+# Compatibility alias:
+# df always represents gateway-level observations in Block 1.
+df = gateway_df.copy()
+
+print("\nGATEWAY-LEVEL DATA VALIDATION")
+print("=" * 70)
+
+print("Original observations:", len(raw_df))
+print("Valid gateway observations:", len(gateway_df))
+
+print("Unique devices:", gateway_df["dev_eui"].nunique())
+
+print(
+    "Unique uplink events:",
+    gateway_df["deduplication_id"].nunique()
+)
+
+print(
+    "Unique gateways:",
+    gateway_df["rx_info_gatewayId"].nunique()
+)
+
+print("Missing SNR:", gateway_df["rx_info_snr"].isna().sum())
+print("Missing RSSI:", gateway_df["rx_info_rssi"].isna().sum())
+print("Missing channel:", gateway_df["rx_info_channel"].isna().sum())
+
+display(gateway_df.head())
+
+
+# ============================================================
+# 11. DUPLICATE RECEPTION VALIDATION
+# ============================================================
+
+# A repeated event ID across different gateways is expected.
+# Only the same event-device-gateway combination is a duplicate.
+
+duplicate_mask = gateway_df.duplicated(
+    subset=[
+        "deduplication_id",
+        "dev_eui",
+        "rx_info_gatewayId"
+    ],
+    keep="first"
+)
+
+print("\nDUPLICATE RECEPTION VALIDATION")
+print("-" * 60)
+
+print(
+    "Repeated event-device-gateway combinations:",
+    duplicate_mask.sum()
+)
+
+# Remove only repeated copies of the same gateway reception.
+if duplicate_mask.any():
+
+    gateway_df = gateway_df.loc[
+        ~duplicate_mask
+    ].reset_index(drop=True)
+
+# Refresh the compatibility alias.
+df = gateway_df.copy()
+
+
+# ============================================================
+# 12. EXTRACT UNIQUE LORAWAN UPLINK EVENTS
+# ============================================================
+
+# One unique event is identified by:
+# (deduplication_id, dev_eui)
+#
+# All gateway-level measurements are retained in the
+# "gateway_measurements" field.
+#
+# The strongest-SNR gateway is selected only as a
+# representative event-level measurement.
+
+event_records = []
+
+for (dedup_id, device_id), group in gateway_df.groupby(
+    ["deduplication_id", "dev_eui"],
+    sort=False,
+    dropna=False
+):
+
+    group = group.sort_values("time")
+
+    gateway_measurements = []
+
+    for _, row in group.iterrows():
+
+        gateway_measurements.append({
+
+            "gateway_id": row["rx_info_gatewayId"],
+
+            "snr": row["rx_info_snr"],
+
+            "rssi": row["rx_info_rssi"],
+
+            "latitude": row["rx_info_latitude"],
+
+            "longitude": row["rx_info_longitude"],
+
+            "altitude": row["rx_info_altitude"]
+
+        })
+
+    # Select the strongest valid SNR reception.
+    valid_snr = group.dropna(
+        subset=["rx_info_snr"]
+    )
+
+    if not valid_snr.empty:
+
+        best_gateway = valid_snr.loc[
+            valid_snr["rx_info_snr"].idxmax()
+        ]
+
+    else:
+
+        best_gateway = group.iloc[0]
+
+    event_records.append({
+
+        "deduplication_id": dedup_id,
+
+        "device": device_id,
+
+        "time": group["time"].min(),
+
+        "f_cnt": group["f_cnt"].iloc[0],
+
+        "dr": group["dr"].iloc[0],
+
+        "snr": best_gateway["rx_info_snr"],
+
+        "rssi": best_gateway["rx_info_rssi"],
+
+        "spreading_factor":
+            group["tx_info_modulation_spreadingFactor"].iloc[0],
+
+        "bandwidth":
+            group["tx_info_modulation_bandwidth"].iloc[0],
+
+        "frequency":
+            group["tx_info_frequency"].iloc[0],
+
+        "code_rate":
+            group["tx_info_modulation_codeRate"].iloc[0],
+
+        "payload_bytes":
+            group["payload_bytes"].iloc[0],
+
+        "gateway_count":
+            group["rx_info_gatewayId"].nunique(),
+
+        "gateway_measurements":
+            gateway_measurements
+
+    })
+
+
+# ============================================================
+# 13. CREATE EVENT-LEVEL DATASET
+# ============================================================
+
+event_df = pd.DataFrame(event_records)
+
+if event_df.empty:
+
+    raise ValueError(
+        "Event extraction failed: event_df is empty."
+    )
+
+event_df = event_df.sort_values(
+    ["device", "time"]
+).reset_index(drop=True)
+
+# Compatibility alias for existing code using events.
+events = event_df.copy()
+
+
+# ============================================================
+# 14. EVENT-LEVEL VALIDATION
+# ============================================================
+
+print("\nUNIQUE UPLINK EVENT VALIDATION")
+print("=" * 70)
+
+print("Gateway receptions:", len(gateway_df))
+print("Unique uplink events:", len(event_df))
+print("Unique devices:", event_df["device"].nunique())
+
+print(
+    "Unique gateways:",
+    gateway_df["rx_info_gatewayId"].nunique()
+)
+
+print("\nGateway count per event:")
+
+print(
+    event_df["gateway_count"]
+    .value_counts()
+    .sort_index()
+)
+
+print("\nRepresentative SNR statistics:")
+
+print(event_df["snr"].describe())
+
+print("\nRepresentative RSSI statistics:")
+
+print(event_df["rssi"].describe())
+
+print("\nSpreading factor distribution:")
+
+print(
+    event_df["spreading_factor"]
+    .value_counts(dropna=False)
+)
+
+display(
+    event_df.drop(
+        columns=["gateway_measurements"]
+    ).head()
+)
+
+
+# ============================================================
+# 15. DATASET INTEGRITY CHECKS
+# ============================================================
+
+assert len(raw_df) > 0, \
+    "Original dataset is empty."
+
+assert len(gateway_df) > 0, \
+    "Gateway-level dataset is empty."
+
+assert len(event_df) > 0, \
+    "Event-level dataset is empty."
+
+assert gateway_df["time"].notna().all(), \
+    "Invalid timestamps remain."
+
+assert gateway_df["deduplication_id"].notna().all(), \
+    "Missing event identifiers remain."
+
+assert gateway_df["dev_eui"].notna().all(), \
+    "Missing device identifiers remain."
+
+assert gateway_df["rx_info_gatewayId"].notna().all(), \
+    "Missing gateway identifiers remain."
+
+assert not gateway_df.duplicated(
+    subset=[
+        "deduplication_id",
+        "dev_eui",
+        "rx_info_gatewayId"
+    ]
+).any(), \
+    "Duplicate gateway receptions remain."
+
+assert event_df["deduplication_id"].nunique() == len(event_df), \
+    "Duplicate unique uplink events detected."
+
+
+# ============================================================
+# 16. SAVE PREPROCESSED DATASETS
+# ============================================================
+
+# Gateway-level observations: all retained receptions.
+gateway_df.to_csv(
+    OUTPUT_DIR / "gateway_reception_observations.csv",
+    index=False
+)
+
+# Event-level observations: one row per unique uplink.
+event_df.drop(
+    columns=["gateway_measurements"]
+).to_csv(
+    OUTPUT_DIR / "unique_uplink_events.csv",
+    index=False
+)
+
+# Separate gateway measurements for each uplink event.
+gateway_measurements_df = gateway_df[
+    [
+        "deduplication_id",
+        "dev_eui",
+        "time",
+        "rx_info_gatewayId",
+        "rx_info_snr",
+        "rx_info_rssi",
+        "rx_info_latitude",
+        "rx_info_longitude",
+        "rx_info_altitude"
+    ]
+].copy()
+
+gateway_measurements_df.to_csv(
+    OUTPUT_DIR / "gateway_measurements.csv",
+    index=False
+)
+
+print("\nAll preprocessed datasets saved successfully.")
+
+
+# ============================================================
+# 17. COMPUTATIONAL DEVICE
+# ============================================================
+
+DEVICE = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+print("\nPyTorch version:", torch.__version__)
+print("Computational device:", DEVICE)
+
+if torch.cuda.is_available():
+
+    print(
+        "GPU:",
+        torch.cuda.get_device_name(0)
+    )
+
+
+# ============================================================
+# 18. REPRODUCIBILITY CONFIGURATION
+# ============================================================
+
+SEED = 9
+
+random.seed(SEED)
+
+np.random.seed(SEED)
+
+torch.manual_seed(SEED)
+
+if torch.cuda.is_available():
+
+    torch.cuda.manual_seed_all(SEED)
+
+
+# ============================================================
+# 19. IDDPG AND BASELINE CONFIGURATION
+# ============================================================
+
+STATE_DIM = 12
+
+ACTION_DIM = 3
+
+HIDDEN_DIM = 256
+
+TRAIN_EPISODES = 100
+
+STEPS_PER_EPISODE = 128
+
+N_EVALUATION = 500
+
+REPLAY_CAPACITY = 100_000
+
+BATCH_SIZE = 128
+
+GAMMA = 0.99
+
+TAU = 0.005
+
+ACTOR_LR = 1e-4
+
+CRITIC_LR = 1e-4
+
+UPDATE_EVERY = 2
+
+WARMUP_STEPS = 500
+
+
+# ============================================================
+# 20. PPO CONFIGURATION
+# ============================================================
+
+PPO_CLIP = 0.2
+
+PPO_EPOCHS = 10
+
+GAE_LAMBDA = 0.95
+
+
+# ============================================================
+# 21. SAC CONFIGURATION
+# ============================================================
+
+SAC_INITIAL_ALPHA = 0.2
+
+
+# ============================================================
+# 22. META-LEARNING CONFIGURATION
+# ============================================================
+
+META_INNER_LR = 1e-4
+
+META_OUTER_LR = 0.05
+
+META_INNER_STEPS = 3
+
+
+# ============================================================
+# 23. LORAWAN ENVIRONMENT CONFIGURATION
+# ============================================================
+
+SNR_THRESHOLD = -10.0
+
+RSSI_THRESHOLD = -120.0
+
+MAX_LATENCY_MS = 15.0
+
+TX_POWER_W = 0.1
+
+PA_EFFICIENCY = 0.35
+
+
+# ============================================================
+# 24. REWARD WEIGHTS
+# ============================================================
+
+REWARD_WEIGHTS = {
+
+    "handover": 0.25,
+
+    "drop": 0.20,
+
+    "constraint": 0.15,
+
+    "snr": 0.15,
+
+    "rate": 0.10,
+
+    "latency": 0.075,
+
+    "energy": 0.075
+
+}
+
+
+# ============================================================
+# 25. BASELINE MODELS
+# ============================================================
+
+MODELS = [
+
+    "IDDPG (Ours)",
+
+    "DDPG",
+
+    "SAC",
+
+    "PPO",
+
+    "MADDPG",
+
+    "Meta"
+
+]
+
+COLORS = {
+
+    "IDDPG (Ours)": "red",
+
+    "DDPG": "black",
+
+    "SAC": "blue",
+
+    "PPO": "purple",
+
+    "MADDPG": "green",
+
+    "Meta": "darkorange"
+
+}
+
+MARKERS = {
+
+    "IDDPG (Ours)": "o",
+
+    "DDPG": "s",
+
+    "SAC": "^",
+
+    "PPO": "D",
+
+    "MADDPG": "v",
+
+    "Meta": "P"
+
+}
+
+
+# ============================================================
+# 26. PUBLICATION PLOTTING CONFIGURATION
+# ============================================================
+
+plt.rcParams.update({
+
+    "font.family": "Times New Roman",
+
+    "font.size": 19,
+
+    "axes.labelsize": 20,
+
+    "xtick.labelsize": 17,
+
+    "ytick.labelsize": 17,
+
+    "legend.fontsize": 14,
+
+    "axes.linewidth": 1.5,
+
+    "lines.linewidth": 2.2,
+
+    "savefig.dpi": 600,
+
+    "figure.dpi": 150,
+
+    "axes.grid": True,
+
+    "grid.linestyle": "--",
+
+    "grid.alpha": 0.35,
+
+    "ps.fonttype": 42,
+
+    "pdf.fonttype": 42
+
+})
+
+
+# ============================================================
+# 27. FINAL INITIALIZATION REPORT
+# ============================================================
+
+print("\n" + "=" * 70)
+
+print("BLOCK 1 INITIALIZATION COMPLETED SUCCESSFULLY")
+
+print("=" * 70)
+
+print("Original dataset:", raw_df.shape)
+
+print("Gateway-level dataset:", gateway_df.shape)
+
+print("Unique uplink events:", event_df.shape)
+
+print("Unique devices:", event_df["device"].nunique())
+
+print(
+    "Unique gateways:",
+    gateway_df["rx_info_gatewayId"].nunique()
+)
+
+print("State dimension:", STATE_DIM)
+
+print("Action dimension:", ACTION_DIM)
+
+print("Training episodes:", TRAIN_EPISODES)
+
+print("Evaluation episodes:", N_EVALUATION)
+
+print("Models:", MODELS)
+
+print("Computational device:", DEVICE)
+
+print("Output directory:", OUTPUT_DIR)
+
+print("=" * 70)
+
+
+# ============================================================
+# 28. CANONICAL DATASET VARIABLES
+# ============================================================
+
+# raw_df       = untouched original CSV
+# original_df  = compatibility copy of original CSV
+# gateway_df   = validated gateway-level receptions
+# df           = compatibility copy of gateway_df
+# event_df     = one row per unique uplink event
+# events       = compatibility copy of event_df
+
+print("\nCANONICAL DATA VARIABLES")
+
+print("raw_df:", raw_df.shape)
+
+print("original_df:", original_df.shape)
+
+print("gateway_df:", gateway_df.shape)
+
+print("df:", df.shape)
+
+print("event_df:", event_df.shape)
+
+print("events:", events.shape)
+
+print("\nBlock 1 is ready for the subsequent experiment blocks.")
+
+
+
+# ============================================================
+# BLOCK 1 INTEGRITY CHECK — DO NOT OVERWRITE THESE DATASETS
+# ============================================================
+
+assert len(raw_df) == 163, f"raw_df corrupted: {raw_df.shape}"
+assert len(gateway_df) == 163, f"gateway_df corrupted: {gateway_df.shape}"
+assert len(event_df) == 41, f"event_df corrupted: {event_df.shape}"
+assert len(events) == 41, f"events corrupted: {events.shape}"
+
+print("\nBLOCK 1 DATA INTEGRITY: PASSED")
+print("raw_df:", raw_df.shape)
+print("gateway_df:", gateway_df.shape)
+print("event_df:", event_df.shape)
+print("events:", events.shape)
+
+# The subsequent experiment blocks must use event_df/events
+# for event-level learning and gateway_df for gateway analysis.
+
+
+# ============================================================
+# BLOCK 2: PREPROCESS LORAWAN DATA
+# Uses the validated datasets generated by Block 1.
+#
+# IMPORTANT:
+# - Does NOT reload the CSV.
+# - Does NOT reparse timestamps.
+# - Does NOT discard gateway-level observations.
+# - Does NOT repeat event extraction.
+# - Preserves all gateway candidates for each uplink.
+# ============================================================
+
+import re
+import numpy as np
+import pandas as pd
+from pathlib import Path
+
+print("\n" + "=" * 70)
+print("BLOCK 2: LORAWAN DATA PREPROCESSING")
+print("=" * 70)
+
+# ------------------------------------------------------------
+# 2.1 Retrieve validated Block 1 datasets
+# ------------------------------------------------------------
+
+if "gateway_df" not in globals():
+    raise NameError("gateway_df is missing. Execute Block 1 first.")
+
+if "event_df" not in globals():
+    raise NameError("event_df is missing. Execute Block 1 first.")
+
+# Preserve gateway-level observations
+df = gateway_df.copy()
+
+# Start with the already extracted unique uplink events
+events = event_df.copy()
+
+# ------------------------------------------------------------
+# 2.2 Validate the input datasets
+# ------------------------------------------------------------
+
+if df.empty:
+    raise ValueError("The gateway-level dataset is empty.")
+
+if events.empty:
+    raise ValueError("The event-level dataset is empty.")
+
+GATEWAY_REQUIRED = [
+    "deduplication_id",
+    "dev_eui",
+    "time",
+    "rx_info_gatewayId",
+    "rx_info_snr",
+    "rx_info_rssi"
+]
+
+missing_gateway = [
+    c for c in GATEWAY_REQUIRED
+    if c not in df.columns
+]
+
+if missing_gateway:
+    raise ValueError(
+        f"Missing gateway-level columns: {missing_gateway}"
+    )
+
+EVENT_REQUIRED = [
+    "deduplication_id",
+    "device",
+    "time",
+    "f_cnt",
+    "snr",
+    "rssi"
+]
+
+missing_events = [
+    c for c in EVENT_REQUIRED
+    if c not in events.columns
+]
+
+if missing_events:
+    raise ValueError(
+        f"Missing event-level columns: {missing_events}"
+    )
+
+# Confirm that Block 1 data has not been overwritten
+assert len(df) == len(gateway_df), (
+    "Gateway-level observations have changed."
+)
+
+assert len(events) == len(event_df), (
+    "Event-level observations have changed."
+)
+
+print("Gateway-level dataset:", df.shape)
+print("Event-level dataset:", events.shape)
+
+# ------------------------------------------------------------
+# 2.3 Convert event-level numerical fields
+# ------------------------------------------------------------
+
+NUMERIC_EVENT_COLUMNS = [
+    "f_cnt",
+    "snr",
+    "rssi",
+    "spreading_factor",
+    "bandwidth",
+    "frequency",
+    "payload_bytes"
+]
+
+for column in NUMERIC_EVENT_COLUMNS:
+    if column in events.columns:
+        events[column] = pd.to_numeric(
+            events[column],
+            errors="coerce"
+        )
+
+# ------------------------------------------------------------
+# 2.4 Standardize coding rate
+# ------------------------------------------------------------
+
+def extract_cr(value):
+
+    if pd.isna(value):
+        return 1
+
+    match = re.search(
+        r"CR_4_(\d+)",
+        str(value)
+    )
+
+    if match:
+        return int(match.group(1)) - 4
+
+    # Support an already numerical coding-rate value
+    try:
+        return int(float(value))
+    except (ValueError, TypeError):
+        return 1
+
+
+if "code_rate" in events.columns:
+
+    events["CR"] = (
+        events["code_rate"]
+        .apply(extract_cr)
+        .clip(1, 4)
+        .astype(int)
+    )
+
+elif "CR" in events.columns:
+
+    events["CR"] = (
+        pd.to_numeric(events["CR"], errors="coerce")
+        .fillna(1)
+        .clip(1, 4)
+        .astype(int)
+    )
+
+else:
+    raise KeyError(
+        "Neither 'code_rate' nor 'CR' exists in event_df."
+    )
+
+# ------------------------------------------------------------
+# 2.5 Standardize spreading factor and bandwidth
+# ------------------------------------------------------------
+
+if "spreading_factor" in events.columns:
+
+    events["SF"] = (
+        events["spreading_factor"]
+        .round()
+        .clip(6, 12)
+        .astype(int)
+    )
+
+elif "SF" in events.columns:
+
+    events["SF"] = (
+        pd.to_numeric(events["SF"], errors="coerce")
+        .clip(6, 12)
+        .astype(int)
+    )
+
+else:
+    raise KeyError(
+        "Spreading factor is missing from event_df."
+    )
+
+
+if "bandwidth" in events.columns:
+
+    events["BW"] = pd.to_numeric(
+        events["bandwidth"],
+        errors="coerce"
+    ).clip(lower=1)
+
+elif "BW" in events.columns:
+
+    events["BW"] = pd.to_numeric(
+        events["BW"],
+        errors="coerce"
+    ).clip(lower=1)
+
+else:
+    raise KeyError(
+        "Bandwidth is missing from event_df."
+    )
+
+# ------------------------------------------------------------
+# 2.6 Construct gateway candidate measurements
+#
+# Each event retains all gateway receptions.
+# The event-level SNR/RSSI in event_df remain the
+# strongest-SNR representative measurements from Block 1.
+# ------------------------------------------------------------
+
+gateway_df_for_events = df.copy()
+
+gateway_df_for_events["rx_info_snr"] = pd.to_numeric(
+    gateway_df_for_events["rx_info_snr"],
+    errors="coerce"
+)
+
+gateway_df_for_events["rx_info_rssi"] = pd.to_numeric(
+    gateway_df_for_events["rx_info_rssi"],
+    errors="coerce"
+)
+
+# Build candidate measurements for every unique uplink
+candidate_records = {}
+
+for (device, packet_id), group in gateway_df_for_events.groupby(
+    ["dev_eui", "deduplication_id"],
+    sort=False
+):
+
+    group = group.dropna(
+        subset=[
+            "rx_info_gatewayId",
+            "rx_info_snr",
+            "rx_info_rssi"
+        ]
+    ).sort_values(
+        "rx_info_snr",
+        ascending=False
+    )
+
+    candidate_records[(str(device), str(packet_id))] = {
+
+        "candidate_snr": group[
+            "rx_info_snr"
+        ].to_numpy(dtype=np.float32),
+
+        "candidate_rssi": group[
+            "rx_info_rssi"
+        ].to_numpy(dtype=np.float32),
+
+        "candidate_gateways": group[
+            "rx_info_gatewayId"
+        ].astype(str).to_numpy(),
+
+        "candidate_count": len(group)
+
+    }
+
+# Attach candidate arrays to the existing event records
+candidate_snr = []
+candidate_rssi = []
+candidate_gateways = []
+candidate_count = []
+
+for _, event in events.iterrows():
+
+    key = (
+        str(event["device"]),
+        str(event["deduplication_id"])
+    )
+
+    if key not in candidate_records:
+        raise ValueError(
+            f"No gateway receptions found for event: {key}"
+        )
+
+    candidates = candidate_records[key]
+
+    candidate_snr.append(candidates["candidate_snr"])
+    candidate_rssi.append(candidates["candidate_rssi"])
+    candidate_gateways.append(candidates["candidate_gateways"])
+    candidate_count.append(candidates["candidate_count"])
+
+events["candidate_snr"] = candidate_snr
+events["candidate_rssi"] = candidate_rssi
+events["candidate_gateways"] = candidate_gateways
+events["candidate_count"] = candidate_count
+
+# ------------------------------------------------------------
+# 2.7 Sort unique uplink events chronologically
+# ------------------------------------------------------------
+
+events["time"] = pd.to_datetime(
+    events["time"],
+    utc=True,
+    errors="coerce"
+)
+
+events = events.dropna(
+    subset=["device", "time"]
+).copy()
+
+events = events.sort_values(
+    ["device", "time"]
+).reset_index(drop=True)
+
+# ------------------------------------------------------------
+# 2.8 Packet-counter gaps
+# ------------------------------------------------------------
+
+events["counter_diff"] = (
+    events.groupby("device")["f_cnt"]
+    .diff()
+)
+
+events["missing_packets"] = np.where(
+    events["counter_diff"] > 1,
+    events["counter_diff"] - 1,
+    0
+)
+
+# First packet of each device is not treated as a loss
+events["missing_packets"] = (
+    events["missing_packets"]
+    .fillna(0)
+)
+
+events["packet_drop"] = (
+    events["missing_packets"]
+    / (events["missing_packets"] + 1)
+)
+
+# Do not count packet-counter resets as packet losses
+events.loc[
+    events["counter_diff"] <= 0,
+    ["missing_packets", "packet_drop"]
+] = 0
+
+# ------------------------------------------------------------
+# 2.9 Calculate actual gateway diversity
+# ------------------------------------------------------------
+
+events["gateway_diversity"] = (
+    events["candidate_count"]
+)
+
+# ------------------------------------------------------------
+# 2.10 Final data-integrity validation
+# ------------------------------------------------------------
+
+if events.empty:
+    raise ValueError(
+        "No valid events remain after event-level processing."
+    )
+
+if events["candidate_count"].isna().any():
+    raise ValueError(
+        "Some events have missing gateway candidate counts."
+    )
+
+if (events["candidate_count"] < 1).any():
+    raise ValueError(
+        "At least one event has no valid gateway candidates."
+    )
+
+if events["candidate_count"].sum() > len(df):
+    raise ValueError(
+        "Candidate reception count exceeds gateway observations."
+    )
+
+# ------------------------------------------------------------
+# 2.11 Print preprocessing results
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("LORAWAN PREPROCESSING RESULTS")
+print("=" * 70)
+
+print("Original observations:", len(raw_df))
+print("Gateway observations:", len(df))
+print("Processed uplink events:", len(events))
+
+print("Unique devices:", events["device"].nunique())
+
+print(
+    "Unique gateways:",
+    df["rx_info_gatewayId"].nunique()
+)
+
+print(
+    "Average gateway candidates:",
+    round(events["candidate_count"].mean(), 3)
+)
+
+print(
+    "Average measured SNR (dB):",
+    round(events["snr"].mean(), 3)
+)
+
+print(
+    "Average measured RSSI (dBm):",
+    round(events["rssi"].mean(), 3)
+)
+
+print("\nSpreading-factor distribution:")
+print(events["SF"].value_counts().sort_index())
+
+print("\nGateway candidates per event:")
+print(events["candidate_count"].value_counts().sort_index())
+
+print("\nFirst five processed events:")
+display(events.head())
+
+# ------------------------------------------------------------
+# 2.12 Save processed datasets
+# ------------------------------------------------------------
+
+DATA_DIR = Path(OUTPUT_DIR)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+events.to_pickle(
+    DATA_DIR / "Processed_LoRa_Events.pkl"
+)
+
+df.to_pickle(
+    DATA_DIR / "Processed_LoRa_Gateway_Receptions.pkl"
+)
+
+events.to_csv(
+    DATA_DIR / "Processed_LoRa_Events.csv",
+    index=False
+)
+
+print("\nSaved processed datasets:")
+print(DATA_DIR / "Processed_LoRa_Events.pkl")
+print(DATA_DIR / "Processed_LoRa_Gateway_Receptions.pkl")
+print(DATA_DIR / "Processed_LoRa_Events.csv")
+
+# ------------------------------------------------------------
+# 2.13 Final integrity confirmation
+# ------------------------------------------------------------
+
+assert len(events) == len(event_df), (
+    "Unexpected change in the number of unique uplink events."
+)
+
+assert len(df) == len(gateway_df), (
+    "Unexpected change in gateway-level observations."
+)
+
+print("\n" + "=" * 70)
+print("BLOCK 2 COMPLETED SUCCESSFULLY")
+print("=" * 70)
+
+print("Gateway observations:", df.shape)
+print("Processed uplink events:", events.shape)
+print("Unique devices:", events["device"].nunique())
+print("Unique gateways:", df["rx_info_gatewayId"].nunique())
+print("Average gateway candidates:", events["candidate_count"].mean())
+
+
+# ============================================================
+# BLOCK 3: PHY FEATURES AND TEMPORAL DATA SPLITTING
+# ============================================================
+
+# ------------------------------------------------------------
+# 3.1 LoRa data-rate calculation
+# ------------------------------------------------------------
+
+def calculate_lora_rate(
+    sf,
+    bw,
+    cr
+):
+
+    return (
+        sf * bw
+        / (2 ** sf)
+        * (4 / (4 + cr))
+    )
+
+
+# ------------------------------------------------------------
+# 3.2 LoRa airtime calculation
+# ------------------------------------------------------------
+
+def calculate_lora_airtime(
+    sf,
+    bw,
+    cr,
+    payload_bytes,
+    preamble=8
+):
+
+    symbol_duration = (
+        2 ** sf
+    ) / bw
+
+    low_data_rate = int(
+        symbol_duration >= 0.016
+    )
+
+    numerator = (
+        8 * payload_bytes
+        - 4 * sf
+        + 28
+        + 16
+    )
+
+    denominator = (
+        4 * (sf - 2 * low_data_rate)
+    )
+
+    payload_symbols = (
+        8
+        + max(
+            np.ceil(
+                numerator / denominator
+            ) * (cr + 4),
+            0
+        )
+    )
+
+    return (
+        preamble + 4.25 + payload_symbols
+    ) * symbol_duration
+
+
+# ------------------------------------------------------------
+# 3.3 Calculate baseline PHY measurements
+# ------------------------------------------------------------
+
+events["data_rate_bps"] = events.apply(
+    lambda row: calculate_lora_rate(
+        row["SF"],
+        row["BW"],
+        row["CR"]
+    ),
+    axis=1
+)
+
+events["airtime_seconds"] = events.apply(
+    lambda row: calculate_lora_airtime(
+        row["SF"],
+        row["BW"],
+        row["CR"],
+        row["payload_bytes"]
+    ),
+    axis=1
+)
+
+events["data_rate_kbps"] = (
+    events["data_rate_bps"] / 1000
+)
+
+events["airtime_ms"] = (
+    events["airtime_seconds"] * 1000
+)
+
+# ------------------------------------------------------------
+# 3.4 Energy estimate
+# ------------------------------------------------------------
+
+events["energy_mj"] = (
+    TX_POWER_W
+    / PA_EFFICIENCY
+    * events["airtime_seconds"]
+    * 1000
+)
+
+# ------------------------------------------------------------
+# 3.5 Temporal train/test split
+# ------------------------------------------------------------
+
+events = events.sort_values(
+    "time"
+).reset_index(drop=True)
+
+split_index = int(
+    len(events) * 0.80
+)
+
+train_events = (
+    events.iloc[:split_index]
+    .reset_index(drop=True)
+)
+
+test_events = (
+    events.iloc[split_index:]
+    .reset_index(drop=True)
+)
+
+# ------------------------------------------------------------
+# 3.6 Evaluation sample selection
+# ------------------------------------------------------------
+
+if len(test_events) >= N_EVALUATION:
+
+    evaluation_indices = np.linspace(
+        0,
+        len(test_events) - 1,
+        N_EVALUATION
+    ).astype(int)
+
+    eval_events = (
+        test_events.iloc[evaluation_indices]
+        .reset_index(drop=True)
+    )
+
+else:
+
+    print(
+        "Warning: test set has fewer than 500 events. "
+        "Sampling with replacement for 500 evaluation points."
+    )
+
+    eval_events = test_events.sample(
+        n=N_EVALUATION,
+        replace=True,
+        random_state=SEED
+    ).reset_index(drop=True)
+
+# ------------------------------------------------------------
+# 3.7 Feature inspection
+# ------------------------------------------------------------
+
+print("\nTraining events:", len(train_events))
+print("Testing events:", len(test_events))
+print("Evaluation events:", len(eval_events))
+
+print("\nPHY feature statistics:")
+
+print(
+    events[
+        [
+            "snr",
+            "rssi",
+            "data_rate_kbps",
+            "airtime_ms",
+            "energy_mj"
+        ]
+    ].describe()
+)
+
+# ------------------------------------------------------------
+# 3.8 Save datasets
+# ------------------------------------------------------------
+
+train_events.to_pickle(
+    DATA_DIR / "Train_Events.pkl"
+)
+
+test_events.to_pickle(
+    DATA_DIR / "Test_Events.pkl"
+)
+
+eval_events.to_pickle(
+    DATA_DIR / "Evaluation_Events.pkl"
+)
+
+print("\nDataset splitting completed.")
+
+
+# ============================================================
+# BLOCK 4: COMMON UAV NETWORK ENVIRONMENT
+# ============================================================
+
+class UAVNetworkEnv:
+
+    def __init__(
+        self,
+        event_data,
+        max_steps=128
+    ):
+
+        self.data = event_data.reset_index(
+            drop=True
+        )
+
+        self.max_steps = max_steps
+
+        self.index = 0
+        self.steps = 0
+
+        self.previous_gateway = None
+        self.previous_snr = -20.0
+
+        self.current_event = None
+
+        self.state_dim = STATE_DIM
+        self.action_dim = ACTION_DIM
+
+        self.reset()
+
+    # --------------------------------------------------------
+    # 4.1 Construct state
+    # --------------------------------------------------------
+
+    def get_state(self, event):
+
+        candidate_snr = event["candidate_snr"]
+
+        candidate_rssi = event["candidate_rssi"]
+
+        best_snr = float(candidate_snr[0])
+
+        best_rssi = float(candidate_rssi[0])
+
+        n_gateways = len(candidate_snr)
+
+        previous_match = 0.0
+
+        previous_snr = -20.0
+
+        if self.previous_gateway is not None:
+
+            gateway_ids = event["candidate_gateways"]
+
+            if self.previous_gateway in gateway_ids:
+
+                position = np.where(
+                    gateway_ids == self.previous_gateway
+                )[0][0]
+
+                previous_match = 1.0
+
+                previous_snr = float(
+                    candidate_snr[position]
+                )
+
+        sf = float(event["SF"])
+
+        bw = float(event["BW"])
+
+        cr = float(event["CR"])
+
+        payload = float(event["payload_bytes"])
+
+        missing = float(event["missing_packets"])
+
+        airtime = float(event["airtime_ms"])
+
+        rate = float(event["data_rate_kbps"])
+
+        # 12-dimensional state
+        state = np.array([
+
+            best_snr / 20.0,
+
+            best_rssi / 120.0,
+
+            sf / 12.0,
+
+            bw / 500000.0,
+
+            cr / 4.0,
+
+            payload / 255.0,
+
+            n_gateways / 5.0,
+
+            missing / 5.0,
+
+            airtime / 2000.0,
+
+            rate / 10.0,
+
+            previous_match,
+
+            previous_snr / 20.0
+
+        ], dtype=np.float32)
+
+        return np.clip(
+            state,
+            -5,
+            5
+        )
+
+    # --------------------------------------------------------
+    # 4.2 Reset
+    # --------------------------------------------------------
+
+    def reset(
+        self,
+        start_index=None
+    ):
+
+        if start_index is None:
+
+            maximum_start = max(
+                0,
+                len(self.data) - self.max_steps
+            )
+
+            self.index = random.randint(
+                0,
+                maximum_start
+            )
+
+        else:
+
+            self.index = int(
+                np.clip(
+                    start_index,
+                    0,
+                    len(self.data) - 1
+                )
+            )
+
+        self.steps = 0
+
+        self.previous_gateway = None
+
+        self.previous_snr = -20.0
+
+        self.current_event = self.data.iloc[
+            self.index
+        ]
+
+        return self.get_state(
+            self.current_event
+        )
+
+    # --------------------------------------------------------
+    # 4.3 Step
+    # --------------------------------------------------------
+
+    def step(self, action):
+
+        action = np.asarray(
+            action,
+            dtype=np.float32
+        )
+
+        action = np.clip(
+            action,
+            -1,
+            1
+        )
+
+        event = self.current_event
+
+        candidate_snr = event["candidate_snr"]
+
+        candidate_rssi = event["candidate_rssi"]
+
+        candidate_gateways = event["candidate_gateways"]
+
+        n_candidates = len(candidate_snr)
+
+        # ----------------------------------------------------
+        # Association action
+        # ----------------------------------------------------
+
+        gateway_rank = int(
+            round(
+                (action[0] + 1)
+                * 0.5
+                * (n_candidates - 1)
+            )
+        )
+
+        gateway_rank = int(
+            np.clip(
+                gateway_rank,
+                0,
+                n_candidates - 1
+            )
+        )
+
+        selected_gateway = str(
+            candidate_gateways[gateway_rank]
+        )
+
+        measured_snr = float(
+            candidate_snr[gateway_rank]
+        )
+
+        measured_rssi = float(
+            candidate_rssi[gateway_rank]
+        )
+
+        # ----------------------------------------------------
+        # Power action
+        # ----------------------------------------------------
+
+        power_multiplier = (
+            0.5
+            + (action[1] + 1) * 0.5
+        )
+
+        # SNR adjustment from relative transmit power
+        power_gain_db = (
+            10 * np.log10(power_multiplier)
+        )
+
+        effective_snr = (
+            measured_snr + power_gain_db
+        )
+
+        effective_rssi = (
+            measured_rssi + power_gain_db
+        )
+
+        # ----------------------------------------------------
+        # Spreading-factor action
+        # ----------------------------------------------------
+
+        selected_sf = int(
+            np.clip(
+                round(
+                    7 + (action[2] + 1) * 2.5
+                ),
+                7,
+                12
+            )
+        )
+
+        bw = float(event["BW"])
+
+        cr = int(event["CR"])
+
+        payload = int(event["payload_bytes"])
+
+        # ----------------------------------------------------
+        # Recalculate PHY performance
+        # ----------------------------------------------------
+
+        data_rate = (
+            calculate_lora_rate(
+                selected_sf,
+                bw,
+                cr
+            ) / 1000
+        )
+
+        airtime = (
+            calculate_lora_airtime(
+                selected_sf,
+                bw,
+                cr,
+                payload
+            )
+        )
+
+        latency_ms = airtime * 1000
+
+        # ----------------------------------------------------
+        # Energy model
+        # ----------------------------------------------------
+
+        energy_mj = (
+            TX_POWER_W
+            * power_multiplier
+            / PA_EFFICIENCY
+            * airtime
+            * 1000
+        )
+
+        # ----------------------------------------------------
+        # Handover/gateway transition
+        # ----------------------------------------------------
+
+        handover = False
+
+        handover_success = False
+
+        if self.previous_gateway is not None:
+
+            handover = (
+                selected_gateway
+                != self.previous_gateway
+            )
+
+            if handover:
+
+                handover_success = (
+                    effective_snr >= SNR_THRESHOLD
+                )
+
+        # ----------------------------------------------------
+        # Packet-drop proxy
+        # ----------------------------------------------------
+
+        missing_packets = float(
+            event["missing_packets"]
+        )
+
+        drop_rate = (
+            missing_packets
+            / (missing_packets + 1)
+        )
+
+        # ----------------------------------------------------
+        # Constraint violation
+        # ----------------------------------------------------
+
+        constraint_violation = (
+
+            effective_snr < SNR_THRESHOLD
+
+            or effective_rssi < RSSI_THRESHOLD
+
+            or latency_ms > MAX_LATENCY_MS
+
+        )
+
+        constraint_satisfaction = (
+            not constraint_violation
+        )
+
+        # ----------------------------------------------------
+        # Normalized utility components
+        # ----------------------------------------------------
+
+        handover_score = float(
+            handover_success
+        )
+
+        snr_score = np.clip(
+            (effective_snr + 20) / 30,
+            0,
+            1
+        )
+
+        rate_score = np.clip(
+            data_rate / 10,
+            0,
+            1
+        )
+
+        latency_score = np.clip(
+            1 - latency_ms / MAX_LATENCY_MS,
+            0,
+            1
+        )
+
+        max_energy = (
+            TX_POWER_W
+            * 1.5
+            / PA_EFFICIENCY
+            * (MAX_LATENCY_MS / 1000)
+            * 1000
+        )
+
+        energy_score = np.clip(
+            1 - energy_mj / max_energy,
+            0,
+            1
+        )
+
+        constraint_score = float(
+            constraint_satisfaction
+        )
+
+        utility = (
+
+            REWARD_WEIGHTS["handover"]
+            * handover_score
+
+            + REWARD_WEIGHTS["drop"]
+            * (1 - drop_rate)
+
+            + REWARD_WEIGHTS["constraint"]
+            * constraint_score
+
+            + REWARD_WEIGHTS["snr"]
+            * snr_score
+
+            + REWARD_WEIGHTS["rate"]
+            * rate_score
+
+            + REWARD_WEIGHTS["latency"]
+            * latency_score
+
+            + REWARD_WEIGHTS["energy"]
+            * energy_score
+
+        )
+
+        # ----------------------------------------------------
+        # Common reward for all algorithms
+        # ----------------------------------------------------
+
+        reward = (
+            10 * utility
+            - 2.0 * float(constraint_violation)
+            - 1.0 * drop_rate
+        )
+
+        # ----------------------------------------------------
+        # Update gateway association history
+        # ----------------------------------------------------
+
+        self.previous_gateway = selected_gateway
+
+        self.previous_snr = effective_snr
+
+        # ----------------------------------------------------
+        # Advance temporal index
+        # ----------------------------------------------------
+
+        self.steps += 1
+
+        self.index += 1
+
+        done = (
+
+            self.steps >= self.max_steps
+
+            or self.index >= len(self.data)
+
+        )
+
+        if not done:
+
+            self.current_event = self.data.iloc[
+                self.index
+            ]
+
+            next_state = self.get_state(
+                self.current_event
+            )
+
+        else:
+
+            next_state = np.zeros(
+                STATE_DIM,
+                dtype=np.float32
+            )
+
+        # ----------------------------------------------------
+        # Evaluation information
+        # ----------------------------------------------------
+
+        info = {
+
+            "handover": float(handover),
+
+            "handover_success": float(
+                handover_success
+            ),
+
+            "drop_rate": float(drop_rate),
+
+            "constraint_violation": float(
+                constraint_violation
+            ),
+
+            "constraint_satisfaction": float(
+                constraint_satisfaction
+            ),
+
+            "snr": float(effective_snr),
+
+            "rssi": float(effective_rssi),
+
+            "data_rate": float(data_rate),
+
+            "latency": float(latency_ms),
+
+            "energy": float(energy_mj),
+
+            "utility": float(utility),
+
+            "reward": float(reward),
+
+            "selected_sf": selected_sf,
+
+            "selected_gateway": selected_gateway
+
+        }
+
+        return (
+            next_state,
+            float(reward),
+            done,
+            info
+        )
+
+
+# ------------------------------------------------------------
+# 4.4 Instantiate environments
+# ------------------------------------------------------------
+
+train_env = UAVNetworkEnv(
+    train_events,
+    max_steps=STEPS_PER_EPISODE
+)
+
+evaluation_env = UAVNetworkEnv(
+    eval_events,
+    max_steps=N_EVALUATION
+)
+
+print("Training environment initialized.")
+print("Evaluation environment initialized.")
+
+print("State dimension:", STATE_DIM)
+print("Action dimension:", ACTION_DIM)
+
+sample_state = train_env.reset()
+
+print("\nExample state:")
+print(sample_state)
+
+
+
+# ============================================================
+# BLOCK 5: NEURAL NETWORKS AND REPLAY BUFFER
+# ============================================================
+
+# ------------------------------------------------------------
+# 5.1 Weight initialization
+# ------------------------------------------------------------
+
+def initialize_weights(module):
+
+    if isinstance(module, nn.Linear):
+
+        nn.init.xavier_uniform_(
+            module.weight
+        )
+
+        nn.init.zeros_(
+            module.bias
+        )
+
+
+# ------------------------------------------------------------
+# 5.2 Residual block for IDDPG
+# ------------------------------------------------------------
+
+class ResidualBlock(nn.Module):
+
+    def __init__(self, dim):
+
+        super().__init__()
+
+        self.fc1 = nn.Linear(dim, dim)
+
+        self.norm1 = nn.LayerNorm(dim)
+
+        self.fc2 = nn.Linear(dim, dim)
+
+        self.norm2 = nn.LayerNorm(dim)
+
+    def forward(self, x):
+
+        residual = x
+
+        x = F.relu(
+            self.norm1(
+                self.fc1(x)
+            )
+        )
+
+        x = self.norm2(
+            self.fc2(x)
+        )
+
+        return F.relu(
+            x + residual
+        )
+
+
+# ------------------------------------------------------------
+# 5.3 Deterministic actor
+# ------------------------------------------------------------
+
+class DeterministicActor(nn.Module):
+
+    def __init__(
+        self,
+        state_dim,
+        action_dim,
+        hidden_dim=256,
+        improved=False
+    ):
+
+        super().__init__()
+
+        self.improved = improved
+
+        self.fc1 = nn.Linear(
+            state_dim,
+            hidden_dim
+        )
+
+        self.fc2 = nn.Linear(
+            hidden_dim,
+            hidden_dim
+        )
+
+        self.norm1 = nn.LayerNorm(
+            hidden_dim
+        )
+
+        self.norm2 = nn.LayerNorm(
+            hidden_dim
+        )
+
+        if improved:
+
+            self.residual = ResidualBlock(
+                hidden_dim
+            )
+
+        self.output = nn.Linear(
+            hidden_dim,
+            action_dim
+        )
+
+        self.apply(
+            initialize_weights
+        )
+
+        # Small output initialization
+        nn.init.uniform_(
+            self.output.weight,
+            -3e-3,
+            3e-3
+        )
+
+        nn.init.uniform_(
+            self.output.bias,
+            -3e-3,
+            3e-3
+        )
+
+    def forward(self, state):
+
+        x = F.relu(
+            self.norm1(
+                self.fc1(state)
+            )
+        )
+
+        x = F.relu(
+            self.norm2(
+                self.fc2(x)
+            )
+        )
+
+        if self.improved:
+
+            x = self.residual(x)
+
+        return torch.tanh(
+            self.output(x)
+        )
+
+
+# ------------------------------------------------------------
+# 5.4 Q critic
+# ------------------------------------------------------------
+
+class QCritic(nn.Module):
+
+    def __init__(
+        self,
+        state_dim,
+        action_dim,
+        hidden_dim=256
+    ):
+
+        super().__init__()
+
+        self.fc1 = nn.Linear(
+            state_dim + action_dim,
+            hidden_dim
+        )
+
+        self.fc2 = nn.Linear(
+            hidden_dim,
+            hidden_dim
+        )
+
+        self.output = nn.Linear(
+            hidden_dim,
+            1
+        )
+
+        self.apply(
+            initialize_weights
+        )
+
+    def forward(
+        self,
+        state,
+        action
+    ):
+
+        x = torch.cat(
+            [state, action],
+            dim=-1
+        )
+
+        x = F.relu(
+            self.fc1(x)
+        )
+
+        x = F.relu(
+            self.fc2(x)
+        )
+
+        return self.output(x)
+
+
+# ------------------------------------------------------------
+# 5.5 Twin Q critic for SAC
+# ------------------------------------------------------------
+
+class TwinQCritic(nn.Module):
+
+    def __init__(
+        self,
+        state_dim,
+        action_dim,
+        hidden_dim=256
+    ):
+
+        super().__init__()
+
+        self.q1 = QCritic(
+            state_dim,
+            action_dim,
+            hidden_dim
+        )
+
+        self.q2 = QCritic(
+            state_dim,
+            action_dim,
+            hidden_dim
+        )
+
+    def forward(
+        self,
+        state,
+        action
+    ):
+
+        return (
+            self.q1(state, action),
+            self.q2(state, action)
+        )
+
+
+# ------------------------------------------------------------
+# 5.6 Gaussian actor for SAC and PPO
+# ------------------------------------------------------------
+
+class GaussianActor(nn.Module):
+
+    def __init__(
+        self,
+        state_dim,
+        action_dim,
+        hidden_dim=256
+    ):
+
+        super().__init__()
+
+        self.fc1 = nn.Linear(
+            state_dim,
+            hidden_dim
+        )
+
+        self.fc2 = nn.Linear(
+            hidden_dim,
+            hidden_dim
+        )
+
+        self.mu = nn.Linear(
+            hidden_dim,
+            action_dim
+        )
+
+        self.log_std = nn.Linear(
+            hidden_dim,
+            action_dim
+        )
+
+        self.apply(
+            initialize_weights
+        )
+
+    def forward(self, state):
+
+        x = F.relu(
+            self.fc1(state)
+        )
+
+        x = F.relu(
+            self.fc2(x)
+        )
+
+        mu = self.mu(x)
+
+        log_std = torch.clamp(
+            self.log_std(x),
+            -5,
+            2
+        )
+
+        std = torch.exp(log_std)
+
+        return mu, std
+
+    def sample(
+        self,
+        state,
+        deterministic=False
+    ):
+
+        mu, std = self.forward(state)
+
+        if deterministic:
+
+            return torch.tanh(mu), None
+
+        distribution = Normal(
+            mu,
+            std
+        )
+
+        z = distribution.rsample()
+
+        action = torch.tanh(z)
+
+        log_prob = (
+            distribution.log_prob(z)
+            - torch.log(
+                1 - action.pow(2) + 1e-6
+            )
+        ).sum(
+            dim=-1,
+            keepdim=True
+        )
+
+        return action, log_prob
+
+
+# ------------------------------------------------------------
+# 5.7 PPO value network
+# ------------------------------------------------------------
+
+class ValueNetwork(nn.Module):
+
+    def __init__(
+        self,
+        state_dim,
+        hidden_dim=256
+    ):
+
+        super().__init__()
+
+        self.network = nn.Sequential(
+
+            nn.Linear(
+                state_dim,
+                hidden_dim
+            ),
+
+            nn.Tanh(),
+
+            nn.Linear(
+                hidden_dim,
+                hidden_dim
+            ),
+
+            nn.Tanh(),
+
+            nn.Linear(
+                hidden_dim,
+                1
+            )
+        )
+
+        self.apply(
+            initialize_weights
+        )
+
+    def forward(self, state):
+
+        return self.network(state)
+
+
+# ------------------------------------------------------------
+# 5.8 Soft update
+# ------------------------------------------------------------
+
+def soft_update(
+    source,
+    target,
+    tau=TAU
+):
+
+    with torch.no_grad():
+
+        for source_param, target_param in zip(
+            source.parameters(),
+            target.parameters()
+        ):
+
+            target_param.data.copy_(
+                tau * source_param.data
+                + (1 - tau) * target_param.data
+            )
+
+
+# ------------------------------------------------------------
+# 5.9 Replay buffer with optional PER
+# ------------------------------------------------------------
+
+class ReplayBuffer:
+
+    def __init__(
+        self,
+        capacity,
+        state_dim,
+        action_dim,
+        prioritized=False
+    ):
+
+        self.capacity = capacity
+
+        self.position = 0
+
+        self.size = 0
+
+        self.prioritized = prioritized
+
+        self.alpha = 0.6
+
+        self.beta = 0.4
+
+        self.beta_increment = 0.001
+
+        self.epsilon = 1e-6
+
+        self.states = np.zeros(
+            (capacity, state_dim),
+            dtype=np.float32
+        )
+
+        self.actions = np.zeros(
+            (capacity, action_dim),
+            dtype=np.float32
+        )
+
+        self.rewards = np.zeros(
+            (capacity, 1),
+            dtype=np.float32
+        )
+
+        self.next_states = np.zeros(
+            (capacity, state_dim),
+            dtype=np.float32
+        )
+
+        self.dones = np.zeros(
+            (capacity, 1),
+            dtype=np.float32
+        )
+
+        self.priorities = np.zeros(
+            capacity,
+            dtype=np.float32
+        )
+
+    def add(
+        self,
+        state,
+        action,
+        reward,
+        next_state,
+        done
+    ):
+
+        idx = self.position
+
+        self.states[idx] = state
+
+        self.actions[idx] = action
+
+        self.rewards[idx] = reward
+
+        self.next_states[idx] = next_state
+
+        self.dones[idx] = done
+
+        max_priority = (
+            self.priorities[:self.size].max()
+            if self.size > 0
+            else 1.0
+        )
+
+        self.priorities[idx] = max_priority
+
+        self.position = (
+            self.position + 1
+        ) % self.capacity
+
+        self.size = min(
+            self.size + 1,
+            self.capacity
+        )
+
+    def sample(self, batch_size):
+
+        if self.prioritized:
+
+            priorities = (
+                self.priorities[:self.size]
+                + self.epsilon
+            )
+
+            probabilities = (
+                priorities ** self.alpha
+            )
+
+            probabilities /= probabilities.sum()
+
+            indices = np.random.choice(
+                self.size,
+                batch_size,
+                p=probabilities
+            )
+
+            weights = (
+                self.size * probabilities[indices]
+            ) ** (-self.beta)
+
+            weights /= weights.max()
+
+            self.beta = min(
+                1.0,
+                self.beta + self.beta_increment
+            )
+
+        else:
+
+            indices = np.random.choice(
+                self.size,
+                batch_size,
+                replace=False
+            )
+
+            weights = np.ones(
+                batch_size,
+                dtype=np.float32
+            )
+
+        batch = (
+
+            torch.as_tensor(
+                self.states[indices],
+                device=DEVICE
+            ),
+
+            torch.as_tensor(
+                self.actions[indices],
+                device=DEVICE
+            ),
+
+            torch.as_tensor(
+                self.rewards[indices],
+                device=DEVICE
+            ),
+
+            torch.as_tensor(
+                self.next_states[indices],
+                device=DEVICE
+            ),
+
+            torch.as_tensor(
+                self.dones[indices],
+                device=DEVICE
+            ),
+
+            torch.as_tensor(
+                weights.reshape(-1, 1),
+                dtype=torch.float32,
+                device=DEVICE
+            ),
+
+            indices
+
+        )
+
+        return batch
+
+    def update_priorities(
+        self,
+        indices,
+        errors
+    ):
+
+        if not self.prioritized:
+            return
+
+        errors = (
+            np.asarray(errors)
+            .reshape(-1)
+        )
+
+        self.priorities[indices] = (
+            np.abs(errors) + self.epsilon
+        )
+
+    def __len__(self):
+
+        return self.size
+
+
+print("Neural-network components initialized.")
+print("Replay buffer supports uniform and prioritized sampling.")
+
+
+
+# ============================================================
+# BLOCK 6: DDPG AND IDDPG AGENTS
+# ============================================================
+
+class DDPGAgent:
+
+    def __init__(
+        self,
+        improved=False
+    ):
+
+        self.improved = improved
+
+        # ----------------------------------------------------
+        # Actor networks
+        # ----------------------------------------------------
+
+        self.actor = DeterministicActor(
+            STATE_DIM,
+            ACTION_DIM,
+            HIDDEN_DIM,
+            improved=improved
+        ).to(DEVICE)
+
+        self.target_actor = copy.deepcopy(
+            self.actor
+        ).to(DEVICE)
+
+        # ----------------------------------------------------
+        # Critic networks
+        # ----------------------------------------------------
+
+        self.critic = QCritic(
+            STATE_DIM,
+            ACTION_DIM,
+            HIDDEN_DIM
+        ).to(DEVICE)
+
+        self.target_critic = copy.deepcopy(
+            self.critic
+        ).to(DEVICE)
+
+        # ----------------------------------------------------
+        # Optimizers
+        # ----------------------------------------------------
+
+        self.actor_optimizer = torch.optim.Adam(
+            self.actor.parameters(),
+            lr=ACTOR_LR
+        )
+
+        self.critic_optimizer = torch.optim.Adam(
+            self.critic.parameters(),
+            lr=CRITIC_LR
+        )
+
+        self.noise = 0.20
+
+    # --------------------------------------------------------
+    # Action selection
+    # --------------------------------------------------------
+
+    def select_action(
+        self,
+        state,
+        explore=True,
+        total_steps=0
+    ):
+
+        state_tensor = torch.as_tensor(
+            state,
+            dtype=torch.float32,
+            device=DEVICE
+        ).unsqueeze(0)
+
+        with torch.no_grad():
+
+            action = self.actor(
+                state_tensor
+            ).cpu().numpy()[0]
+
+        if explore:
+
+            if self.improved:
+
+                # Adaptive exploration
+                noise_scale = (
+                    0.25
+                    * np.exp(-total_steps / 20000)
+                    + 0.03
+                )
+
+            else:
+
+                noise_scale = self.noise
+
+            action += np.random.normal(
+                0,
+                noise_scale,
+                size=ACTION_DIM
+            )
+
+        return np.clip(
+            action,
+            -1,
+            1
+        )
+
+    # --------------------------------------------------------
+    # Training update
+    # --------------------------------------------------------
+
+    def update(self, replay_buffer):
+
+        if len(replay_buffer) < BATCH_SIZE:
+            return None
+
+        (
+            states,
+            actions,
+            rewards,
+            next_states,
+            dones,
+            weights,
+            indices
+        ) = replay_buffer.sample(
+            BATCH_SIZE
+        )
+
+        # ----------------------------------------------------
+        # Target Q
+        # ----------------------------------------------------
+
+        with torch.no_grad():
+
+            next_actions = self.target_actor(
+                next_states
+            )
+
+            target_q = self.target_critic(
+                next_states,
+                next_actions
+            )
+
+            y = (
+                rewards
+                + GAMMA
+                * (1 - dones)
+                * target_q
+            )
+
+        # ----------------------------------------------------
+        # Critic update
+        # ----------------------------------------------------
+
+        current_q = self.critic(
+            states,
+            actions
+        )
+
+        td_errors = (
+            y - current_q
+        )
+
+        critic_loss = (
+            weights
+            * td_errors.pow(2)
+        ).mean()
+
+        self.critic_optimizer.zero_grad()
+
+        critic_loss.backward()
+
+        torch.nn.utils.clip_grad_norm_(
+            self.critic.parameters(),
+            5.0
+        )
+
+        self.critic_optimizer.step()
+
+        # ----------------------------------------------------
+        # Prioritized replay update for IDDPG
+        # ----------------------------------------------------
+
+        replay_buffer.update_priorities(
+            indices,
+            td_errors.detach().cpu().numpy()
+        )
+
+        # ----------------------------------------------------
+        # Actor update
+        # ----------------------------------------------------
+
+        actor_loss = -self.critic(
+            states,
+            self.actor(states)
+        ).mean()
+
+        self.actor_optimizer.zero_grad()
+
+        actor_loss.backward()
+
+        torch.nn.utils.clip_grad_norm_(
+            self.actor.parameters(),
+            5.0
+        )
+
+        self.actor_optimizer.step()
+
+        # ----------------------------------------------------
+        # Target updates
+        # ----------------------------------------------------
+
+        soft_update(
+            self.actor,
+            self.target_actor
+        )
+
+        soft_update(
+            self.critic,
+            self.target_critic
+        )
+
+        return {
+
+            "actor_loss": actor_loss.item(),
+
+            "critic_loss": critic_loss.item(),
+
+            "total_loss": (
+                actor_loss.item()
+                + critic_loss.item()
+            )
+        }
+
+
+# ------------------------------------------------------------
+# Instantiate architectures
+# ------------------------------------------------------------
+
+iddpg_agent = DDPGAgent(
+    improved=True
+)
+
+ddpg_agent = DDPGAgent(
+    improved=False
+)
+
+print("IDDPG architecture:")
+print(iddpg_agent.actor)
+
+print("\nDDPG architecture:")
+print(ddpg_agent.actor)
+
+print("\nBoth agents initialized.")
+
+
+
+# ============================================================
+# BLOCK 7: SAC AGENT
+# ============================================================
+
+class SACAgent:
+
+    def __init__(self):
+
+        self.actor = GaussianActor(
+            STATE_DIM,
+            ACTION_DIM,
+            HIDDEN_DIM
+        ).to(DEVICE)
+
+        self.critic = TwinQCritic(
+            STATE_DIM,
+            ACTION_DIM,
+            HIDDEN_DIM
+        ).to(DEVICE)
+
+        self.target_critic = copy.deepcopy(
+            self.critic
+        ).to(DEVICE)
+
+        self.actor_optimizer = torch.optim.Adam(
+            self.actor.parameters(),
+            lr=ACTOR_LR
+        )
+
+        self.critic_optimizer = torch.optim.Adam(
+            self.critic.parameters(),
+            lr=CRITIC_LR
+        )
+
+        # Automatic entropy tuning
+        self.log_alpha = torch.tensor(
+            np.log(SAC_INITIAL_ALPHA),
+            dtype=torch.float32,
+            device=DEVICE,
+            requires_grad=True
+        )
+
+        self.alpha_optimizer = torch.optim.Adam(
+            [self.log_alpha],
+            lr=ACTOR_LR
+        )
+
+        self.target_entropy = -float(
+            ACTION_DIM
+        )
+
+    @property
+    def alpha(self):
+
+        return self.log_alpha.exp()
+
+    # --------------------------------------------------------
+    # Action selection
+    # --------------------------------------------------------
+
+    def select_action(
+        self,
+        state,
+        explore=True,
+        total_steps=0
+    ):
+
+        state_tensor = torch.as_tensor(
+            state,
+            dtype=torch.float32,
+            device=DEVICE
+        ).unsqueeze(0)
+
+        with torch.no_grad():
+
+            action, _ = self.actor.sample(
+                state_tensor,
+                deterministic=not explore
+            )
+
+        return action.cpu().numpy()[0]
+
+    # --------------------------------------------------------
+    # Training
+    # --------------------------------------------------------
+
+    def update(self, replay_buffer):
+
+        if len(replay_buffer) < BATCH_SIZE:
+            return None
+
+        (
+            states,
+            actions,
+            rewards,
+            next_states,
+            dones,
+            weights,
+            indices
+        ) = replay_buffer.sample(
+            BATCH_SIZE
+        )
+
+        # ----------------------------------------------------
+        # Target critic update
+        # ----------------------------------------------------
+
+        with torch.no_grad():
+
+            next_actions, next_log_prob = (
+                self.actor.sample(
+                    next_states
+                )
+            )
+
+            target_q1, target_q2 = (
+                self.target_critic(
+                    next_states,
+                    next_actions
+                )
+            )
+
+            target_q = (
+                torch.minimum(
+                    target_q1,
+                    target_q2
+                )
+                - self.alpha.detach()
+                * next_log_prob
+            )
+
+            y = (
+                rewards
+                + GAMMA
+                * (1 - dones)
+                * target_q
+            )
+
+        # ----------------------------------------------------
+        # Twin critic loss
+        # ----------------------------------------------------
+
+        q1, q2 = self.critic(
+            states,
+            actions
+        )
+
+        critic_loss = (
+
+            F.mse_loss(
+                q1,
+                y
+            )
+
+            + F.mse_loss(
+                q2,
+                y
+            )
+
+        )
+
+        self.critic_optimizer.zero_grad()
+
+        critic_loss.backward()
+
+        self.critic_optimizer.step()
+
+        # ----------------------------------------------------
+        # Actor update
+        # ----------------------------------------------------
+
+        new_actions, log_prob = (
+            self.actor.sample(states)
+        )
+
+        q1_new, q2_new = self.critic(
+            states,
+            new_actions
+        )
+
+        min_q = torch.minimum(
+            q1_new,
+            q2_new
+        )
+
+        actor_loss = (
+            self.alpha.detach() * log_prob
+            - min_q
+        ).mean()
+
+        self.actor_optimizer.zero_grad()
+
+        actor_loss.backward()
+
+        self.actor_optimizer.step()
+
+        # ----------------------------------------------------
+        # Entropy coefficient update
+        # ----------------------------------------------------
+
+        alpha_loss = -(
+            self.log_alpha
+            * (
+                log_prob.detach()
+                + self.target_entropy
+            )
+        ).mean()
+
+        self.alpha_optimizer.zero_grad()
+
+        alpha_loss.backward()
+
+        self.alpha_optimizer.step()
+
+        # ----------------------------------------------------
+        # Target network update
+        # ----------------------------------------------------
+
+        soft_update(
+            self.critic,
+            self.target_critic
+        )
+
+        return {
+
+            "actor_loss": actor_loss.item(),
+
+            "critic_loss": critic_loss.item(),
+
+            "total_loss": (
+                actor_loss.item()
+                + critic_loss.item()
+            ),
+
+            "alpha": self.alpha.item()
+        }
+
+
+sac_agent = SACAgent()
+
+print("SAC architecture initialized.")
+print(sac_agent.actor)
+print(sac_agent.critic)
+
+
+# ============================================================
+# BLOCK 8: PPO AGENT
+# ============================================================
+
+class PPOAgent:
+
+    def __init__(self):
+
+        self.actor = GaussianActor(
+            STATE_DIM,
+            ACTION_DIM,
+            HIDDEN_DIM
+        ).to(DEVICE)
+
+        self.critic = ValueNetwork(
+            STATE_DIM,
+            HIDDEN_DIM
+        ).to(DEVICE)
+
+        self.actor_optimizer = torch.optim.Adam(
+            self.actor.parameters(),
+            lr=ACTOR_LR
+        )
+
+        self.critic_optimizer = torch.optim.Adam(
+            self.critic.parameters(),
+            lr=CRITIC_LR
+        )
+
+    # --------------------------------------------------------
+    # Action selection
+    # --------------------------------------------------------
+
+    def select_action(
+        self,
+        state,
+        deterministic=False
+    ):
+
+        state_tensor = torch.as_tensor(
+            state,
+            dtype=torch.float32,
+            device=DEVICE
+        ).unsqueeze(0)
+
+        with torch.no_grad():
+
+            action, log_prob = (
+                self.actor.sample(
+                    state_tensor,
+                    deterministic=deterministic
+                )
+            )
+
+            value = self.critic(
+                state_tensor
+            )
+
+        if deterministic:
+
+            return (
+                action.cpu().numpy()[0],
+                None,
+                value.item()
+            )
+
+        return (
+            action.cpu().numpy()[0],
+            log_prob.item(),
+            value.item()
+        )
+
+    # --------------------------------------------------------
+    # Log probability of stored actions
+    # --------------------------------------------------------
+
+    def evaluate_actions(
+        self,
+        states,
+        actions
+    ):
+
+        mu, std = self.actor(states)
+
+        distribution = Normal(
+            mu,
+            std
+        )
+
+        actions = torch.clamp(
+            actions,
+            -0.999999,
+            0.999999
+        )
+
+        raw_actions = torch.atanh(
+            actions
+        )
+
+        log_prob = (
+            distribution.log_prob(raw_actions)
+            - torch.log(
+                1 - actions.pow(2) + 1e-6
+            )
+        ).sum(
+            dim=-1,
+            keepdim=True
+        )
+
+        entropy = distribution.entropy().sum(
+            dim=-1,
+            keepdim=True
+        )
+
+        values = self.critic(
+            states
+        )
+
+        return (
+            log_prob,
+            entropy,
+            values
+        )
+
+    # --------------------------------------------------------
+    # PPO update with GAE
+    # --------------------------------------------------------
+
+    def update(
+        self,
+        states,
+        actions,
+        old_log_probs,
+        rewards,
+        dones,
+        values,
+        next_value
+    ):
+
+        rewards = np.asarray(
+            rewards,
+            dtype=np.float32
+        )
+
+        dones = np.asarray(
+            dones,
+            dtype=np.float32
+        )
+
+        values = np.asarray(
+            values,
+            dtype=np.float32
+        )
+
+        # ----------------------------------------------------
+        # Generalized advantage estimation
+        # ----------------------------------------------------
+
+        advantages = np.zeros_like(
+            rewards
+        )
+
+        gae = 0.0
+
+        for t in reversed(
+            range(len(rewards))
+        ):
+
+            if t == len(rewards) - 1:
+
+                next_val = next_value
+
+            else:
+
+                next_val = values[t + 1]
+
+            delta = (
+                rewards[t]
+                + GAMMA
+                * (1 - dones[t])
+                * next_val
+                - values[t]
+            )
+
+            gae = (
+                delta
+                + GAMMA
+                * GAE_LAMBDA
+                * (1 - dones[t])
+                * gae
+            )
+
+            advantages[t] = gae
+
+        returns = (
+            advantages + values
+        )
+
+        # ----------------------------------------------------
+        # Tensor conversion
+        # ----------------------------------------------------
+
+        states = torch.as_tensor(
+            np.asarray(states),
+            dtype=torch.float32,
+            device=DEVICE
+        )
+
+        actions = torch.as_tensor(
+            np.asarray(actions),
+            dtype=torch.float32,
+            device=DEVICE
+        )
+
+        old_log_probs = torch.as_tensor(
+            np.asarray(old_log_probs),
+            dtype=torch.float32,
+            device=DEVICE
+        ).reshape(-1, 1)
+
+        advantages = torch.as_tensor(
+            advantages,
+            dtype=torch.float32,
+            device=DEVICE
+        ).reshape(-1, 1)
+
+        returns = torch.as_tensor(
+            returns,
+            dtype=torch.float32,
+            device=DEVICE
+        ).reshape(-1, 1)
+
+        # Normalize advantages
+        advantages = (
+            advantages - advantages.mean()
+        ) / (
+            advantages.std() + 1e-8
+        )
+
+        dataset_size = len(states)
+
+        total_losses = []
+
+        actor_losses = []
+
+        critic_losses = []
+
+        # ----------------------------------------------------
+        # Multiple optimization epochs
+        # ----------------------------------------------------
+
+        for _ in range(PPO_EPOCHS):
+
+            indices = torch.randperm(
+                dataset_size,
+                device=DEVICE
+            )
+
+            for start in range(
+                0,
+                dataset_size,
+                BATCH_SIZE
+            ):
+
+                batch_idx = indices[
+                    start:start + BATCH_SIZE
+                ]
+
+                batch_states = states[batch_idx]
+
+                batch_actions = actions[batch_idx]
+
+                batch_old_log = old_log_probs[batch_idx]
+
+                batch_advantages = advantages[batch_idx]
+
+                batch_returns = returns[batch_idx]
+
+                new_log_probs, entropy, new_values = (
+                    self.evaluate_actions(
+                        batch_states,
+                        batch_actions
+                    )
+                )
+
+                # Probability ratio
+                ratio = torch.exp(
+                    new_log_probs - batch_old_log
+                )
+
+                # Clipped objective
+                surrogate1 = (
+                    ratio * batch_advantages
+                )
+
+                surrogate2 = (
+                    torch.clamp(
+                        ratio,
+                        1 - PPO_CLIP,
+                        1 + PPO_CLIP
+                    )
+                    * batch_advantages
+                )
+
+                actor_loss = -torch.minimum(
+                    surrogate1,
+                    surrogate2
+                ).mean()
+
+                critic_loss = F.mse_loss(
+                    new_values,
+                    batch_returns
+                )
+
+                entropy_bonus = entropy.mean()
+
+                total_loss = (
+                    actor_loss
+                    + 0.5 * critic_loss
+                    - 0.01 * entropy_bonus
+                )
+
+                # Update both networks
+                self.actor_optimizer.zero_grad()
+
+                self.critic_optimizer.zero_grad()
+
+                total_loss.backward()
+
+                torch.nn.utils.clip_grad_norm_(
+                    self.actor.parameters(),
+                    0.5
+                )
+
+                torch.nn.utils.clip_grad_norm_(
+                    self.critic.parameters(),
+                    0.5
+                )
+
+                self.actor_optimizer.step()
+
+                self.critic_optimizer.step()
+
+                total_losses.append(
+                    total_loss.item()
+                )
+
+                actor_losses.append(
+                    actor_loss.item()
+                )
+
+                critic_losses.append(
+                    critic_loss.item()
+                )
+
+        return {
+
+            "actor_loss": np.mean(actor_losses),
+
+            "critic_loss": np.mean(critic_losses),
+
+            "total_loss": np.mean(total_losses)
+
+        }
+
+
+ppo_agent = PPOAgent()
+
+print("PPO architecture initialized.")
+print(ppo_agent.actor)
+print(ppo_agent.critic)
+
+
+# ============================================================
+# BLOCK 9: MADDPG AGENT
+# ============================================================
+
+class MADDPGAgent:
+
+    def __init__(self):
+
+        self.n_agents = ACTION_DIM
+
+        # ----------------------------------------------------
+        # Independent actors
+        # ----------------------------------------------------
+
+        self.actors = nn.ModuleList([
+
+            DeterministicActor(
+                STATE_DIM,
+                1,
+                HIDDEN_DIM
+            )
+
+            for _ in range(self.n_agents)
+
+        ]).to(DEVICE)
+
+        self.target_actors = copy.deepcopy(
+            self.actors
+        ).to(DEVICE)
+
+        # ----------------------------------------------------
+        # Centralized critic
+        # ----------------------------------------------------
+
+        self.critic = QCritic(
+            STATE_DIM,
+            self.n_agents,
+            HIDDEN_DIM
+        ).to(DEVICE)
+
+        self.target_critic = copy.deepcopy(
+            self.critic
+        ).to(DEVICE)
+
+        # ----------------------------------------------------
+        # Optimizers
+        # ----------------------------------------------------
+
+        self.actor_optimizers = [
+
+            torch.optim.Adam(
+                actor.parameters(),
+                lr=ACTOR_LR
+            )
+
+            for actor in self.actors
+
+        ]
+
+        self.critic_optimizer = torch.optim.Adam(
+            self.critic.parameters(),
+            lr=CRITIC_LR
+        )
+
+    # --------------------------------------------------------
+    # Joint action selection
+    # --------------------------------------------------------
+
+    def select_action(
+        self,
+        state,
+        explore=True,
+        total_steps=0
+    ):
+
+        state_tensor = torch.as_tensor(
+            state,
+            dtype=torch.float32,
+            device=DEVICE
+        ).unsqueeze(0)
+
+        actions = []
+
+        with torch.no_grad():
+
+            for actor in self.actors:
+
+                action = actor(
+                    state_tensor
+                ).item()
+
+                actions.append(action)
+
+        actions = np.array(
+            actions,
+            dtype=np.float32
+        )
+
+        if explore:
+
+            actions += np.random.normal(
+                0,
+                0.15,
+                size=self.n_agents
+            )
+
+        return np.clip(
+            actions,
+            -1,
+            1
+        )
+
+    # --------------------------------------------------------
+    # MADDPG training
+    # --------------------------------------------------------
+
+    def update(self, replay_buffer):
+
+        if len(replay_buffer) < BATCH_SIZE:
+            return None
+
+        (
+            states,
+            actions,
+            rewards,
+            next_states,
+            dones,
+            weights,
+            indices
+        ) = replay_buffer.sample(
+            BATCH_SIZE
+        )
+
+        # ----------------------------------------------------
+        # Target joint actions
+        # ----------------------------------------------------
+
+        with torch.no_grad():
+
+            target_actions = torch.cat(
+                [
+                    actor(next_states)
+                    for actor in self.target_actors
+                ],
+                dim=1
+            )
+
+            target_q = self.target_critic(
+                next_states,
+                target_actions
+            )
+
+            y = (
+                rewards
+                + GAMMA
+                * (1 - dones)
+                * target_q
+            )
+
+        # ----------------------------------------------------
+        # Centralized critic update
+        # ----------------------------------------------------
+
+        current_q = self.critic(
+            states,
+            actions
+        )
+
+        critic_loss = F.mse_loss(
+            current_q,
+            y
+        )
+
+        self.critic_optimizer.zero_grad()
+
+        critic_loss.backward()
+
+        self.critic_optimizer.step()
+
+        # ----------------------------------------------------
+        # Independent actor updates
+        # ----------------------------------------------------
+
+        actor_losses = []
+
+        for i in range(self.n_agents):
+
+            joint_actions = []
+
+            for j, actor in enumerate(
+                self.actors
+            ):
+
+                action_j = actor(
+                    states
+                )
+
+                if i != j:
+
+                    action_j = action_j.detach()
+
+                joint_actions.append(
+                    action_j
+                )
+
+            joint_actions = torch.cat(
+                joint_actions,
+                dim=1
+            )
+
+            actor_loss = -self.critic(
+                states,
+                joint_actions
+            ).mean()
+
+            self.actor_optimizers[i].zero_grad()
+
+            actor_loss.backward()
+
+            self.actor_optimizers[i].step()
+
+            actor_losses.append(
+                actor_loss.item()
+            )
+
+        # ----------------------------------------------------
+        # Soft target updates
+        # ----------------------------------------------------
+
+        soft_update(
+            self.actors,
+            self.target_actors
+        )
+
+        soft_update(
+            self.critic,
+            self.target_critic
+        )
+
+        return {
+
+            "actor_loss": np.mean(actor_losses),
+
+            "critic_loss": critic_loss.item(),
+
+            "total_loss": (
+                np.mean(actor_losses)
+                + critic_loss.item()
+            )
+
+        }
+
+
+maddpg_agent = MADDPGAgent()
+
+print("MADDPG initialized.")
+print("Number of cooperative actors:", ACTION_DIM)
+print("Centralized critic:")
+print(maddpg_agent.critic)
+
+
+
+# ============================================================
+# BLOCK 10: META-DDPG AGENT
+# ============================================================
+
+class MetaDDPGAgent(DDPGAgent):
+
+    def __init__(self):
+
+        super().__init__(
+            improved=False
+        )
+
+        self.inner_lr = META_INNER_LR
+
+        self.outer_lr = META_OUTER_LR
+
+        self.inner_steps = META_INNER_STEPS
+
+        self.meta_loss_history = []
+
+    # --------------------------------------------------------
+    # Task-specific inner adaptation
+    # --------------------------------------------------------
+
+    def meta_adapt(
+        self,
+        episode_transitions
+    ):
+
+        if len(episode_transitions) < 8:
+            return None
+
+        # Extract episode states
+        episode_states = np.asarray(
+            [
+                transition[0]
+                for transition in episode_transitions
+            ],
+            dtype=np.float32
+        )
+
+        states = torch.as_tensor(
+            episode_states,
+            dtype=torch.float32,
+            device=DEVICE
+        )
+
+        # ----------------------------------------------------
+        # Clone global actor
+        # ----------------------------------------------------
+
+        adapted_actor = copy.deepcopy(
+            self.actor
+        ).to(DEVICE)
+
+        inner_optimizer = torch.optim.Adam(
+            adapted_actor.parameters(),
+            lr=self.inner_lr
+        )
+
+        inner_losses = []
+
+        # ----------------------------------------------------
+        # Inner-loop task adaptation
+        # ----------------------------------------------------
+
+        for _ in range(self.inner_steps):
+
+            batch_size = min(
+                BATCH_SIZE,
+                len(states)
+            )
+
+            indices = torch.randperm(
+                len(states),
+                device=DEVICE
+            )[:batch_size]
+
+            task_states = states[indices]
+
+            # Adapt actor using the current critic
+            inner_loss = -self.critic(
+                task_states,
+                adapted_actor(task_states)
+            ).mean()
+
+            inner_optimizer.zero_grad()
+
+            inner_loss.backward()
+
+            inner_optimizer.step()
+
+            inner_losses.append(
+                inner_loss.item()
+            )
+
+        # ----------------------------------------------------
+        # Reptile-style outer update
+        # ----------------------------------------------------
+
+        with torch.no_grad():
+
+            for global_param, adapted_param in zip(
+                self.actor.parameters(),
+                adapted_actor.parameters()
+            ):
+
+                global_param.data.add_(
+                    self.outer_lr
+                    * (
+                        adapted_param.data
+                        - global_param.data
+                    )
+                )
+
+        meta_loss = float(
+            np.mean(inner_losses)
+        )
+
+        self.meta_loss_history.append(
+            meta_loss
+        )
+
+        return meta_loss
+
+
+meta_agent = MetaDDPGAgent()
+
+print("Meta-DDPG architecture initialized.")
+
+print("Inner learning rate:", META_INNER_LR)
+print("Outer learning rate:", META_OUTER_LR)
+print("Inner adaptation steps:", META_INNER_STEPS)
+
+
+# ============================================================
+# BLOCK 11: INITIALIZE SIX INDEPENDENT RL AGENTS
+# ============================================================
+
+agents = {
+
+    "IDDPG (Ours)": DDPGAgent(
+        improved=True
+    ),
+
+    "DDPG": DDPGAgent(
+        improved=False
+    ),
+
+    "SAC": SACAgent(),
+
+    "PPO": PPOAgent(),
+
+    "MADDPG": MADDPGAgent(),
+
+    "Meta": MetaDDPGAgent()
+
+}
+
+# ------------------------------------------------------------
+# Individual replay buffers
+# ------------------------------------------------------------
+
+replay_buffers = {
+
+    "IDDPG (Ours)": ReplayBuffer(
+        REPLAY_CAPACITY,
+        STATE_DIM,
+        ACTION_DIM,
+        prioritized=True
+    ),
+
+    "DDPG": ReplayBuffer(
+        REPLAY_CAPACITY,
+        STATE_DIM,
+        ACTION_DIM,
+        prioritized=False
+    ),
+
+    "SAC": ReplayBuffer(
+        REPLAY_CAPACITY,
+        STATE_DIM,
+        ACTION_DIM,
+        prioritized=False
+    ),
+
+    "MADDPG": ReplayBuffer(
+        REPLAY_CAPACITY,
+        STATE_DIM,
+        ACTION_DIM,
+        prioritized=False
+    ),
+
+    "Meta": ReplayBuffer(
+        REPLAY_CAPACITY,
+        STATE_DIM,
+        ACTION_DIM,
+        prioritized=False
+    )
+
+}
+
+# PPO uses on-policy trajectories instead of replay memory.
+
+# ------------------------------------------------------------
+# Training histories
+# ------------------------------------------------------------
+
+training_history = {
+
+    model: {
+
+        "reward": [],
+
+        "loss": [],
+
+        "actor_loss": [],
+
+        "critic_loss": []
+
+    }
+
+    for model in MODELS
+
+}
+
+print("\nAgent initialization completed.")
+
+for model in MODELS:
+
+    print(
+        f"{model}: {agents[model].__class__.__name__}"
+    )
+
+# ============================================================
+# BLOCK 12: TRAIN ALL SIX RL MODELS
+# ============================================================
+
+import gc
+
+start_training_time = time.time()
+
+# ------------------------------------------------------------
+# Common helper for PPO value estimation
+# ------------------------------------------------------------
+
+def get_ppo_value(agent, state):
+
+    state_tensor = torch.as_tensor(
+        state,
+        dtype=torch.float32,
+        device=DEVICE
+    ).unsqueeze(0)
+
+    with torch.no_grad():
+
+        return agent.critic(
+            state_tensor
+        ).item()
+
+
+# ------------------------------------------------------------
+# Training loop
+# ------------------------------------------------------------
+
+for model_name in MODELS:
+
+    print("\n" + "=" * 65)
+
+    print("TRAINING:", model_name)
+
+    print("=" * 65)
+
+    agent = agents[model_name]
+
+    # Independent environment instance
+    env = UAVNetworkEnv(
+        train_events,
+        max_steps=STEPS_PER_EPISODE
+    )
+
+    replay_buffer = replay_buffers.get(
+        model_name,
+        None
+    )
+
+    total_steps = 0
+
+    for episode in range(
+        TRAIN_EPISODES
+    ):
+
+        # Same starting position for every model
+        maximum_start = max(
+            0,
+            len(train_events)
+            - STEPS_PER_EPISODE
+            - 1
+        )
+
+        start_index = (
+            episode * STEPS_PER_EPISODE
+        ) % (maximum_start + 1)
+
+        state = env.reset(
+            start_index=start_index
+        )
+
+        episode_reward = 0.0
+
+        episode_losses = []
+
+        actor_losses = []
+
+        critic_losses = []
+
+        # ----------------------------------------------------
+        # PPO rollout storage
+        # ----------------------------------------------------
+
+        ppo_states = []
+
+        ppo_actions = []
+
+        ppo_log_probs = []
+
+        ppo_rewards = []
+
+        ppo_dones = []
+
+        ppo_values = []
+
+        # ----------------------------------------------------
+        # Meta adaptation storage
+        # ----------------------------------------------------
+
+        episode_transitions = []
+
+        # ----------------------------------------------------
+        # Interaction loop
+        # ----------------------------------------------------
+
+        for step in range(
+            STEPS_PER_EPISODE
+        ):
+
+            total_steps += 1
+
+            # ================================================
+            # 1. Action selection
+            # ================================================
+
+            if model_name == "PPO":
+
+                action, log_prob, value = (
+                    agent.select_action(
+                        state,
+                        deterministic=False
+                    )
+                )
+
+                ppo_states.append(
+                    state.copy()
+                )
+
+                ppo_actions.append(
+                    action.copy()
+                )
+
+                ppo_log_probs.append(
+                    log_prob
+                )
+
+                ppo_values.append(
+                    value
+                )
+
+            else:
+
+                action = agent.select_action(
+                    state,
+                    explore=True,
+                    total_steps=total_steps
+                )
+
+            # ================================================
+            # 2. Environment interaction
+            # ================================================
+
+            (
+                next_state,
+                reward,
+                done,
+                info
+            ) = env.step(action)
+
+            episode_reward += reward
+
+            # ================================================
+            # 3. Store transitions
+            # ================================================
+
+            if model_name == "PPO":
+
+                ppo_rewards.append(
+                    reward
+                )
+
+                ppo_dones.append(
+                    float(done)
+                )
+
+            else:
+
+                replay_buffer.add(
+                    state,
+                    action,
+                    reward,
+                    next_state,
+                    float(done)
+                )
+
+                episode_transitions.append(
+                    (
+                        state.copy(),
+                        action.copy(),
+                        reward,
+                        next_state.copy(),
+                        float(done)
+                    )
+                )
+
+            # ================================================
+            # 4. Off-policy learning
+            # ================================================
+
+            if (
+                model_name != "PPO"
+                and total_steps >= WARMUP_STEPS
+                and total_steps % UPDATE_EVERY == 0
+                and len(replay_buffer) >= BATCH_SIZE
+            ):
+
+                loss_info = agent.update(
+                    replay_buffer
+                )
+
+                if loss_info is not None:
+
+                    episode_losses.append(
+                        loss_info["total_loss"]
+                    )
+
+                    actor_losses.append(
+                        loss_info["actor_loss"]
+                    )
+
+                    critic_losses.append(
+                        loss_info["critic_loss"]
+                    )
+
+            state = next_state
+
+            if done:
+                break
+
+        # ================================================
+        # 5. PPO policy update
+        # ================================================
+
+        if model_name == "PPO":
+
+            if done:
+
+                next_value = 0.0
+
+            else:
+
+                next_value = get_ppo_value(
+                    agent,
+                    next_state
+                )
+
+            loss_info = agent.update(
+
+                states=ppo_states,
+
+                actions=ppo_actions,
+
+                old_log_probs=ppo_log_probs,
+
+                rewards=ppo_rewards,
+
+                dones=ppo_dones,
+
+                values=ppo_values,
+
+                next_value=next_value
+
+            )
+
+            episode_losses.append(
+                loss_info["total_loss"]
+            )
+
+            actor_losses.append(
+                loss_info["actor_loss"]
+            )
+
+            critic_losses.append(
+                loss_info["critic_loss"]
+            )
+
+        # ================================================
+        # 6. Meta-learning outer adaptation
+        # ================================================
+
+        if model_name == "Meta":
+
+            meta_loss = agent.meta_adapt(
+                episode_transitions
+            )
+
+            if meta_loss is not None:
+
+                episode_losses.append(
+                    meta_loss
+                )
+
+        # ================================================
+        # 7. Store episode statistics
+        # ================================================
+
+        training_history[model_name][
+            "reward"
+        ].append(
+            episode_reward / max(
+                len(ppo_rewards)
+                if model_name == "PPO"
+                else len(episode_transitions),
+                1
+            )
+        )
+
+        training_history[model_name][
+            "loss"
+        ].append(
+            np.mean(episode_losses)
+            if len(episode_losses) > 0
+            else np.nan
+        )
+
+        training_history[model_name][
+            "actor_loss"
+        ].append(
+            np.mean(actor_losses)
+            if len(actor_losses) > 0
+            else np.nan
+        )
+
+        training_history[model_name][
+            "critic_loss"
+        ].append(
+            np.mean(critic_losses)
+            if len(critic_losses) > 0
+            else np.nan
+        )
+
+        # ================================================
+        # 8. Print progress
+        # ================================================
+
+        if (
+            (episode + 1) % 10 == 0
+            or episode == 0
+        ):
+
+            print(
+
+                f"{model_name} | "
+
+                f"Episode {episode + 1:03d}/"
+                f"{TRAIN_EPISODES} | "
+
+                f"Reward: "
+                f"{training_history[model_name]['reward'][-1]:.4f} | "
+
+                f"Loss: "
+                f"{training_history[model_name]['loss'][-1]:.6f}"
+
+            )
+
+    # --------------------------------------------------------
+    # Save model parameters
+    # --------------------------------------------------------
+    
+# ============================================================
+# MODEL CHECKPOINT DIRECTORY — PATH CORRECTION
+# ============================================================
+
+    from pathlib import Path
+
+    MODEL_DIR = Path(OUTPUT_DIR) / "Trained_Models"
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+
+    print("Model checkpoint directory:", MODEL_DIR)
+
+    checkpoint = {
+
+        "model": model_name,
+
+        "state_dim": STATE_DIM,
+
+        "action_dim": ACTION_DIM,
+
+        "actor": agent.actor.state_dict()
+        if hasattr(agent, "actor")
+        else None,
+
+        "training_history":
+            training_history[model_name]
+
+    }
+
+    if model_name == "MADDPG":
+
+        checkpoint["actors"] = (
+            agent.actors.state_dict()
+        )
+
+        checkpoint["critic"] = (
+            agent.critic.state_dict()
+        )
+
+    elif model_name == "PPO":
+
+        checkpoint["critic"] = (
+            agent.critic.state_dict()
+        )
+
+    elif model_name == "SAC":
+
+        checkpoint["critic"] = (
+            agent.critic.state_dict()
+        )
+
+        checkpoint["log_alpha"] = (
+            agent.log_alpha.detach().cpu()
+        )
+
+    else:
+
+        checkpoint["critic"] = (
+            agent.critic.state_dict()
+        )
+
+        checkpoint["target_actor"] = (
+            agent.target_actor.state_dict()
+        )
+
+        checkpoint["target_critic"] = (
+            agent.target_critic.state_dict()
+        )
+
+    torch.save(
+        checkpoint,
+        MODEL_DIR / (
+            model_name.replace(
+                " ",
+                "_"
+            ).replace(
+                "(",
+                ""
+            ).replace(
+                ")",
+                ""
+            ) + ".pth"
+        )
+    )
+
+    print(
+        f"\nFinished training {model_name}."
+    )
+
+    gc.collect()
+
+    if torch.cuda.is_available():
+
+        torch.cuda.empty_cache()
+
+
+# ------------------------------------------------------------
+# Total training duration
+# ------------------------------------------------------------
+
+training_duration = (
+    time.time() - start_training_time
+)
+
+print("\n" + "=" * 65)
+
+print("ALL SIX MODELS TRAINED.")
+
+print(
+    f"Total training time: "
+    f"{training_duration / 60:.2f} minutes"
+)
+
+print("=" * 65)
+
+
+
+# ============================================================
+# BLOCK 13: EVALUATE ALL TRAINED MODELS
+# ============================================================
+
+def evaluate_agent(
+    agent,
+    model_name,
+    event_data,
+    n_evaluation=500
+):
+
+    env = UAVNetworkEnv(
+        event_data,
+        max_steps=n_evaluation
+    )
+
+    state = env.reset(
+        start_index=0
+    )
+
+    records = []
+
+    for step in range(
+        n_evaluation
+    ):
+
+        # ----------------------------------------------------
+        # Deterministic evaluation
+        # ----------------------------------------------------
+
+        if model_name == "PPO":
+
+            action, _, _ = (
+                agent.select_action(
+                    state,
+                    deterministic=True
+                )
+            )
+
+        else:
+
+            action = agent.select_action(
+                state,
+                explore=False
+            )
+
+        # ----------------------------------------------------
+        # Environment interaction
+        # ----------------------------------------------------
+
+        (
+            next_state,
+            reward,
+            done,
+            info
+        ) = env.step(action)
+
+        record = info.copy()
+
+        record["evaluation_sample"] = step + 1
+
+        record["model"] = model_name
+
+        record["evaluation_reward"] = reward
+
+        records.append(record)
+
+        state = next_state
+
+        if done:
+            break
+
+    return pd.DataFrame(records)
+
+
+# ------------------------------------------------------------
+# 13.1 Evaluate each model
+# ------------------------------------------------------------
+
+evaluation_results = {}
+
+for model_name in MODELS:
+
+    print(
+        f"\nEvaluating {model_name}..."
+    )
+
+    evaluation_results[model_name] = (
+        evaluate_agent(
+            agent=agents[model_name],
+            model_name=model_name,
+            event_data=eval_events,
+            n_evaluation=N_EVALUATION
+        )
+    )
+
+    print(
+        "Completed samples:",
+        len(evaluation_results[model_name])
+    )
+
+
+# ------------------------------------------------------------
+# 13.2 Check evaluation consistency
+# ------------------------------------------------------------
+
+for model_name in MODELS:
+
+    if len(
+        evaluation_results[model_name]
+    ) != N_EVALUATION:
+
+        raise RuntimeError(
+            f"{model_name} did not complete "
+            f"all {N_EVALUATION} evaluation samples."
+        )
+
+print("\nAll six models evaluated successfully.")
+
+
+
+# ============================================================
+# BLOCK 14: CALCULATE NINE NETWORK METRICS
+# ============================================================
+
+ROLLING_WINDOW = 25
+
+network_metrics = {}
+
+# ------------------------------------------------------------
+# 14.1 Rolling average helper
+# ------------------------------------------------------------
+
+def rolling_mean(
+    values,
+    window=ROLLING_WINDOW
+):
+
+    return (
+        pd.Series(
+            np.asarray(values, dtype=float)
+        )
+        .rolling(
+            window=window,
+            min_periods=1
+        )
+        .mean()
+        .to_numpy()
+    )
+
+
+# ------------------------------------------------------------
+# 14.2 Rolling handover success rate
+# ------------------------------------------------------------
+
+def calculate_handover_rate(
+    data,
+    window=ROLLING_WINDOW
+):
+
+    handovers = data["handover"].to_numpy()
+
+    successes = (
+        data["handover_success"].to_numpy()
+    )
+
+    rolling_attempts = (
+        pd.Series(handovers)
+        .rolling(
+            window=window,
+            min_periods=1
+        )
+        .sum()
+        .to_numpy()
+    )
+
+    rolling_successes = (
+        pd.Series(successes)
+        .rolling(
+            window=window,
+            min_periods=1
+        )
+        .sum()
+        .to_numpy()
+    )
+
+    rate = np.divide(
+
+        rolling_successes,
+
+        rolling_attempts,
+
+        out=np.full(
+            len(rolling_attempts),
+            np.nan
+        ),
+
+        where=rolling_attempts > 0
+
+    )
+
+    return rate * 100
+
+
+# ------------------------------------------------------------
+# 14.3 Calculate metrics for all models
+# ------------------------------------------------------------
+
+for model_name in MODELS:
+
+    data = evaluation_results[
+        model_name
+    ]
+
+    metrics = {}
+
+    # (a) Handover success rate
+    metrics["Handover Success Rate"] = (
+        calculate_handover_rate(data)
+    )
+
+    # (b) Bearer drop proxy
+    metrics["Bearer Drop Rate"] = (
+        rolling_mean(
+            data["drop_rate"].to_numpy()
+        ) * 100
+    )
+
+    # (c) Constraint violation rate
+    metrics["Constraint Violation Rate"] = (
+        rolling_mean(
+            data["constraint_violation"].to_numpy()
+        ) * 100
+    )
+
+    # (d) Constraint satisfaction rate
+    metrics["Constraint Satisfaction Rate"] = (
+        100 - metrics[
+            "Constraint Violation Rate"
+        ]
+    )
+
+    # (e) SNR
+    metrics["SNR"] = rolling_mean(
+        data["snr"].to_numpy()
+    )
+
+    # (f) Data rate
+    metrics["Data Rate"] = rolling_mean(
+        data["data_rate"].to_numpy()
+    )
+
+    # (g) Latency
+    metrics["Latency"] = rolling_mean(
+        data["latency"].to_numpy()
+    )
+
+    # (h) Energy
+    metrics["Energy"] = rolling_mean(
+        data["energy"].to_numpy()
+    )
+
+    # (i) Utility
+    metrics["Utility"] = rolling_mean(
+        data["utility"].to_numpy()
+    )
+
+    network_metrics[model_name] = metrics
+
+
+print("Nine network metrics calculated.")
+
+for model_name in MODELS:
+
+    print(
+        f"\n{model_name}"
+    )
+
+    for metric_name, values in (
+        network_metrics[model_name].items()
+    ):
+
+        print(
+            f"{metric_name}: "
+            f"{np.nanmean(values):.4f}"
+        )
+
+
+
+# ============================================================
+# BLOCK 15: TRAINING REWARD AND LOSS DATA
+# ============================================================
+
+training_metrics = {}
+
+for model_name in MODELS:
+
+    reward = np.asarray(
+        training_history[model_name]["reward"],
+        dtype=float
+    )
+
+    loss = np.asarray(
+        training_history[model_name]["loss"],
+        dtype=float
+    )
+
+    actor_loss = np.asarray(
+        training_history[model_name]["actor_loss"],
+        dtype=float
+    )
+
+    critic_loss = np.asarray(
+        training_history[model_name]["critic_loss"],
+        dtype=float
+    )
+
+    # Interpolate missing initial losses
+    reward = (
+        pd.Series(reward)
+        .interpolate(
+            limit_direction="both"
+        )
+        .to_numpy()
+    )
+
+    loss = (
+        pd.Series(loss)
+        .interpolate(
+            limit_direction="both"
+        )
+        .to_numpy()
+    )
+
+    actor_loss = (
+        pd.Series(actor_loss)
+        .interpolate(
+            limit_direction="both"
+        )
+        .to_numpy()
+    )
+
+    critic_loss = (
+        pd.Series(critic_loss)
+        .interpolate(
+            limit_direction="both"
+        )
+        .to_numpy()
+    )
+
+    training_metrics[model_name] = {
+
+        "Average Reward": reward,
+
+        "Training Loss": loss,
+
+        "Actor Loss": actor_loss,
+
+        "Critic Loss": critic_loss
+
+    }
+
+
+print("Training metrics prepared.")
+
+for model_name in MODELS:
+
+    print(
+        f"\n{model_name}:"
+    )
+
+    print(
+        "Final average reward:",
+        training_metrics[model_name][
+            "Average Reward"
+        ][-1]
+    )
+
+    print(
+        "Final training loss:",
+        training_metrics[model_name][
+            "Training Loss"
+        ][-1]
+    )
+
+
+
+# ============================================================
+# BLOCK 16: PLOT NINE NETWORK PERFORMANCE METRICS
+# ============================================================
+
+x_eval = np.arange(
+    1,
+    N_EVALUATION + 1
+)
+
+METRIC_PLOT_SETTINGS = {
+
+    "Handover Success Rate": {
+        "ylabel": "Handover Success Rate (%)",
+        "filename": "01_Handover_Success_Rate",
+        "ylim": (0, 100)
+    },
+
+    "Bearer Drop Rate": {
+        "ylabel": "Bearer Drop Rate (%)",
+        "filename": "02_Bearer_Drop_Rate",
+        "ylim": (0, 100)
+    },
+
+    "Constraint Violation Rate": {
+        "ylabel": "Constraint Violation Rate (%)",
+        "filename": "03_Constraint_Violation_Rate",
+        "ylim": (0, 100)
+    },
+
+    "Constraint Satisfaction Rate": {
+        "ylabel": "Constraint Satisfaction Rate (%)",
+        "filename": "04_Constraint_Satisfaction_Rate",
+        "ylim": (0, 100)
+    },
+
+    "SNR": {
+        "ylabel": "SNR (dB)",
+        "filename": "05_SNR",
+        "ylim": None
+    },
+
+    "Data Rate": {
+        "ylabel": "Data Rate (kbps)",
+        "filename": "06_Data_Rate",
+        "ylim": None
+    },
+
+    "Latency": {
+        "ylabel": "Latency (ms)",
+        "filename": "07_Latency",
+        "ylim": None
+    },
+
+    "Energy": {
+        "ylabel": "Energy Consumption (mJ)",
+        "filename": "08_Energy",
+        "ylim": None
+    },
+
+    "Utility": {
+        "ylabel": "Utility",
+        "filename": "09_Utility",
+        "ylim": (0, 1)
+    }
+
+}
+
+
+# ============================================================
+# MODEL CHECKPOINT DIRECTORY — PATH CORRECTION
+# ============================================================
+
+from pathlib import Path
+
+PLOT_DIR = Path(OUTPUT_DIR) / "Trained_Models"
+PLOT_DIR.mkdir(parents=True, exist_ok=True)
+
+print("Model checkpoint directory:", PLOT_DIR)
+
+def plot_network_metric(
+    metric_name,
+    config
+):
+
+    fig, ax = plt.subplots(
+        figsize=(11, 7)
+    )
+
+    for model_name in MODELS:
+
+        y = network_metrics[
+            model_name
+        ][metric_name]
+
+        ax.plot(
+
+            x_eval,
+
+            y,
+
+            label=model_name,
+
+            color=COLORS[model_name],
+
+            marker=MARKERS[model_name],
+
+            markevery=35,
+
+            markersize=6,
+
+            linewidth=2.2
+
+        )
+
+    ax.set_xlabel(
+        "Number of Evaluation Samples"
+    )
+
+    ax.set_ylabel(
+        config["ylabel"]
+    )
+
+    ax.set_xlim(
+        1,
+        N_EVALUATION
+    )
+
+    if config["ylim"] is not None:
+
+        ax.set_ylim(
+            config["ylim"]
+        )
+
+    # Boxed axes
+    for spine in ax.spines.values():
+
+        spine.set_visible(True)
+
+        spine.set_linewidth(1.5)
+
+    ax.grid(
+        True,
+        linestyle="--",
+        alpha=0.35
+    )
+
+    # IDDPG first in legend
+    ax.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.02),
+        ncol=6,
+        frameon=True,
+        edgecolor="black",
+        fancybox=False
+    )
+
+    fig.tight_layout()
+
+    filename = config["filename"]
+
+    fig.savefig(
+        PLOT_DIR / f"{filename}.eps",
+        format="eps",
+        bbox_inches="tight"
+    )
+
+    fig.savefig(
+        PLOT_DIR / f"{filename}.png",
+        dpi=600,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+
+    plt.close(fig)
+
+
+# ------------------------------------------------------------
+# Generate nine figures
+# ------------------------------------------------------------
+
+for metric_name, config in (
+    METRIC_PLOT_SETTINGS.items()
+):
+
+    print(
+        "Generating:",
+        metric_name
+    )
+
+    plot_network_metric(
+        metric_name,
+        config
+    )
+
+print("\nNine network figures generated.")
+
+
+
+# ============================================================
+# BLOCK 17: PLOT AVERAGE REWARD AND TRAINING LOSS
+# ============================================================
+
+epochs = np.arange(
+    1,
+    TRAIN_EPISODES + 1
+)
+
+
+def smooth_curve(
+    values,
+    window=5
+):
+
+    return (
+        pd.Series(values)
+        .rolling(
+            window=window,
+            min_periods=1
+        )
+        .mean()
+        .to_numpy()
+    )
+
+
+def plot_training_curve(
+    metric_name,
+    ylabel,
+    filename
+):
+
+    fig, ax = plt.subplots(
+        figsize=(11, 7)
+    )
+
+    for model_name in MODELS:
+
+        values = training_metrics[
+            model_name
+        ][metric_name]
+
+        smoothed = smooth_curve(
+            values,
+            window=5
+        )
+
+        ax.plot(
+
+            epochs,
+
+            smoothed,
+
+            label=model_name,
+
+            color=COLORS[model_name],
+
+            marker=MARKERS[model_name],
+
+            markevery=8,
+
+            markersize=6,
+
+            linewidth=2.2
+
+        )
+
+    ax.set_xlabel(
+        "Training Epochs"
+    )
+
+    ax.set_ylabel(
+        ylabel
+    )
+
+    ax.set_xlim(
+        1,
+        TRAIN_EPISODES
+    )
+
+    for spine in ax.spines.values():
+
+        spine.set_visible(True)
+
+        spine.set_linewidth(1.5)
+
+    ax.grid(
+        True,
+        linestyle="--",
+        alpha=0.35
+    )
+
+    ax.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.02),
+        ncol=6,
+        frameon=True,
+        edgecolor="black",
+        fancybox=False
+    )
+
+    fig.tight_layout()
+
+    fig.savefig(
+        PLOT_DIR / f"{filename}.eps",
+        format="eps",
+        bbox_inches="tight"
+    )
+
+    fig.savefig(
+        PLOT_DIR / f"{filename}.png",
+        dpi=600,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+
+    plt.close(fig)
+
+
+# (j) Average reward
+plot_training_curve(
+    metric_name="Average Reward",
+    ylabel="Average Reward",
+    filename="10_Average_Reward"
+)
+
+# (k) Training loss
+plot_training_curve(
+    metric_name="Training Loss",
+    ylabel="Training Loss",
+    filename="11_Training_Loss"
+)
+
+print("\nTraining plots generated.")
+
+
+
+
+# ============================================================
+# BLOCK 18: EXPORT COMPLETE EXPERIMENTAL RESULTS
+# ============================================================
+
+# ------------------------------------------------------------
+# 18.1 Export all network evaluation metrics
+# ------------------------------------------------------------
+
+network_records = []
+
+for model_name in MODELS:
+
+    for i in range(N_EVALUATION):
+
+        record = {
+
+            "Evaluation_Sample": i + 1,
+
+            "Model": model_name
+
+        }
+
+        for metric_name, values in (
+            network_metrics[model_name].items()
+        ):
+
+            record[metric_name] = values[i]
+
+        network_records.append(record)
+
+
+network_df = pd.DataFrame(
+    network_records
+)
+
+network_df.to_csv(
+    DATA_DIR / "All_Network_Metrics.csv",
+    index=False
+)
+
+
+# ------------------------------------------------------------
+# 18.2 Export raw evaluation records
+# ------------------------------------------------------------
+
+evaluation_df = pd.concat(
+    [
+        evaluation_results[model]
+        for model in MODELS
+    ],
+    ignore_index=True
+)
+
+evaluation_df.to_csv(
+    DATA_DIR / "All_Evaluation_Records.csv",
+    index=False
+)
+
+
+# ------------------------------------------------------------
+# 18.3 Export reward and loss
+# ------------------------------------------------------------
+
+training_records = []
+
+for model_name in MODELS:
+
+    for i in range(TRAIN_EPISODES):
+
+        training_records.append({
+
+            "Epoch": i + 1,
+
+            "Model": model_name,
+
+            "Average_Reward":
+                training_metrics[model_name][
+                    "Average Reward"
+                ][i],
+
+            "Training_Loss":
+                training_metrics[model_name][
+                    "Training Loss"
+                ][i]
+
+        })
+
+
+training_df = pd.DataFrame(
+    training_records
+)
+
+training_df.to_csv(
+    DATA_DIR / "Training_Reward_Loss.csv",
+    index=False
+)
+
+
+# ------------------------------------------------------------
+# 18.4 Export actor and critic losses
+# ------------------------------------------------------------
+
+loss_records = []
+
+for model_name in MODELS:
+
+    for i in range(TRAIN_EPISODES):
+
+        loss_records.append({
+
+            "Epoch": i + 1,
+
+            "Model": model_name,
+
+            "Actor_Loss":
+                training_metrics[model_name][
+                    "Actor Loss"
+                ][i],
+
+            "Critic_Loss":
+                training_metrics[model_name][
+                    "Critic Loss"
+                ][i]
+
+        })
+
+
+loss_df = pd.DataFrame(
+    loss_records
+)
+
+loss_df.to_csv(
+    DATA_DIR / "Training_Actor_Critic_Loss.csv",
+    index=False
+)
+
+
+# ------------------------------------------------------------
+# 18.5 Comparative performance summary
+# ------------------------------------------------------------
+
+summary_records = []
+
+for model_name in MODELS:
+
+    record = {
+
+        "Model": model_name
+
+    }
+
+    # Network metrics
+    for metric_name, values in (
+        network_metrics[model_name].items()
+    ):
+
+        values = np.asarray(
+            values,
+            dtype=float
+        )
+
+        record[f"Mean_{metric_name}"] = (
+            np.nanmean(values)
+        )
+
+        record[f"Std_{metric_name}"] = (
+            np.nanstd(values)
+        )
+
+    # Training metrics
+    record["Mean_Training_Reward"] = (
+        np.nanmean(
+            training_metrics[model_name][
+                "Average Reward"
+            ]
+        )
+    )
+
+    record["Final_Training_Reward"] = (
+        training_metrics[model_name][
+            "Average Reward"
+        ][-1]
+    )
+
+    record["Final_Training_Loss"] = (
+        training_metrics[model_name][
+            "Training Loss"
+        ][-1]
+    )
+
+    # Handover statistics
+    raw_eval = evaluation_results[
+        model_name
+    ]
+
+    record["Total_Handover_Attempts"] = (
+        raw_eval["handover"].sum()
+    )
+
+    record["Successful_Handovers"] = (
+        raw_eval["handover_success"].sum()
+    )
+
+    summary_records.append(record)
+
+
+summary_df = pd.DataFrame(
+    summary_records
+)
+
+summary_df.to_csv(
+    DATA_DIR / "Comparative_Performance_Summary3.csv",
+    index=False
+)
+
+
+# ------------------------------------------------------------
+# 18.6 Display summary
+# ------------------------------------------------------------
+
+pd.set_option(
+    "display.max_columns",
+    None
+)
+
+pd.set_option(
+    "display.width",
+    250
+)
+
+print("\n" + "=" * 90)
+
+print("SIX-MODEL COMPARATIVE PERFORMANCE SUMMARY")
+
+print("=" * 90)
+
+print(
+    summary_df.round(5).to_string(
+        index=False
+    )
+)
+
+
+# ============================================================
+# MODEL CHECKPOINT DIRECTORY — PATH CORRECTION
+# ============================================================
+
+from pathlib import Path
+
+MODEL_DIR = Path(OUTPUT_DIR) / "Trained_Models"
+MODEL_DIR.mkdir(parents=True, exist_ok=True)
+
+print("Model checkpoint directory:", MODEL_DIR)
+
+# ------------------------------------------------------------
+# 18.7 Final output locations
+# ------------------------------------------------------------
+
+print("\n" + "=" * 90)
+
+print("EXPERIMENT COMPLETED")
+
+print("=" * 90)
+
+print("\nModels:")
+print(MODELS)
+
+print("\nNetwork metrics:")
+print(DATA_DIR / "All_Network_Metrics4.csv")
+
+print("\nRaw evaluation records:")
+print(DATA_DIR / "All_Evaluation_Records4.csv")
+
+print("\nTraining reward and loss:")
+print(DATA_DIR / "Training_Reward_Loss4.csv")
+
+print("\nActor and critic losses:")
+print(DATA_DIR / "Training_Actor_Critic_Loss4.csv")
+
+print("\nComparative summary:")
+print(DATA_DIR / "Comparative_Performance_Summary4.csv")
+
+print("\nModel checkpoints:")
+print(MODEL_DIR)
+
+print("\nPublication figures:")
+print(PLOT_DIR)
+
+print("\nTotal training duration (minutes):",
+      round(training_duration / 60, 2))
+
+
+# ============================================================
+# BLOCK 19: MODEL PERFORMANCE RANKING
+# ============================================================
+
+# Higher is better
+HIGHER_IS_BETTER = [
+    "Handover Success Rate",
+    "Constraint Satisfaction Rate",
+    "SNR",
+    "Data Rate",
+    "Utility"
+]
+
+# Lower is better
+LOWER_IS_BETTER = [
+    "Bearer Drop Rate",
+    "Constraint Violation Rate",
+    "Latency",
+    "Energy"
+]
+
+ranking_results = []
+
+for metric in (
+    HIGHER_IS_BETTER + LOWER_IS_BETTER
+):
+
+    scores = {}
+
+    for model_name in MODELS:
+
+        scores[model_name] = np.nanmean(
+            network_metrics[model_name][metric]
+        )
+
+    reverse = (
+        metric in HIGHER_IS_BETTER
+    )
+
+    sorted_models = sorted(
+        scores,
+        key=scores.get,
+        reverse=reverse
+    )
+
+    ranking_results.append({
+
+        "Metric": metric,
+
+        "Best_Model": sorted_models[0],
+
+        "Best_Value": scores[
+            sorted_models[0]
+        ],
+
+        "IDDPG_Value": scores[
+            "IDDPG (Ours)"
+        ],
+
+        "IDDPG_Rank": (
+            sorted_models.index(
+                "IDDPG (Ours)"
+            ) + 1
+        )
+
+    })
+
+
+ranking_df = pd.DataFrame(
+    ranking_results
+)
+
+ranking_df.to_csv(
+    DATA_DIR / "Model_Performance_Ranking3.csv",
+    index=False
+)
+
+print("\nMODEL PERFORMANCE RANKING")
+
+print(
+    ranking_df.to_string(
+        index=False
+    )
+)

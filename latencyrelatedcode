@@ -1,0 +1,1350 @@
+# CONTINUATION AFTER BLOCK 1
+# Blocks 2-7: environment, agents, training, evaluation, statistics, plots.
+# Run in the SAME Colab runtime after Block 1.
+
+import copy, time, gc, tracemalloc
+from collections import deque
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.distributions import Normal
+import matplotlib.pyplot as plt
+
+# ------------------------------------------------------------------
+# BLOCK 2 — ENVIRONMENT AND METRIC DEFINITIONS
+# ------------------------------------------------------------------
+# Dataset limitation: Block 1 has logged SNR/RSSI/gateway receptions,
+# but no ground-truth handover outcome, bearer-drop label, or latency.
+# Thus HSR and BDR below are explicitly defined proxies. Computational
+# latency is measured policy-inference time, not network latency.
+# ============================================================
+# BLOCK 1: COMPLETE DATA INITIALIZATION, PREPROCESSING,
+#          LORAWAN EVENT EXTRACTION AND EXPERIMENT CONFIGURATION
+# ============================================================
+
+# ============================================================
+# 1. IMPORTS
+# ============================================================
+
+import os
+import re
+import copy
+import random
+import warnings
+import math
+import time
+import json
+
+from pathlib import Path
+from collections import deque
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from torch.distributions import Normal
+
+warnings.filterwarnings("ignore")
+
+
+# ============================================================
+# 2. GOOGLE DRIVE
+# ============================================================
+
+from google.colab import drive
+
+drive.mount("/content/drive")
+
+
+# ============================================================
+# 3. PROJECT PATHS
+# ============================================================
+
+BASE_DIR = Path("/content/drive/MyDrive/UAV/UAV")
+
+CSV_PATH = BASE_DIR / "LORAlog.csv"
+
+OUTPUT_DIR = BASE_DIR / "IDDPG_Complete_Experimental_Results12"
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+if not CSV_PATH.exists():
+    raise FileNotFoundError(
+        f"Dataset does not exist: {CSV_PATH}"
+    )
+
+print("=" * 70)
+print("PROJECT INITIALIZATION")
+print("=" * 70)
+
+print("Dataset:", CSV_PATH)
+print("Output directory:", OUTPUT_DIR)
+
+
+# ============================================================
+# 4. LOAD ORIGINAL DATASET
+# ============================================================
+
+raw_df = pd.read_csv(CSV_PATH)
+
+if raw_df.empty:
+    raise ValueError("The original dataset is empty.")
+
+raw_df.columns = raw_df.columns.astype(str).str.strip()
+
+# Compatibility variable for any existing code that references
+# original_df. Do not overwrite raw_df or original_df later.
+original_df = raw_df.copy()
+
+print("\nOriginal dataset loaded successfully.")
+print("Original dataset shape:", raw_df.shape)
+
+display(raw_df.head())
+
+
+# ============================================================
+# 5. VERIFY REQUIRED COLUMNS
+# ============================================================
+
+required_columns = [
+    "deduplication_id",
+    "time",
+    "dev_eui",
+    "dr",
+    "f_cnt",
+    "data",
+    "rx_info_snr",
+    "rx_info_rssi",
+    "rx_info_time",
+    "rx_info_channel",
+    "rx_info_gatewayId",
+    "tx_info_frequency",
+    "tx_info_modulation_bandwidth",
+    "tx_info_modulation_spreadingFactor",
+    "tx_info_modulation_codeRate"
+]
+
+missing_columns = [
+    col for col in required_columns
+    if col not in raw_df.columns
+]
+
+if missing_columns:
+    raise ValueError(
+        f"Missing required columns: {missing_columns}"
+    )
+
+print("\nRequired columns verified.")
+
+
+# ============================================================
+# 6. CREATE GATEWAY-LEVEL DATASET
+# ============================================================
+
+# Each row represents one gateway reception of an uplink.
+# Multiple gateways may receive the same LoRaWAN transmission.
+#
+# Therefore, do not deduplicate using deduplication_id alone.
+
+gateway_df = raw_df.copy()
+
+# Retain the original timestamp for auditing.
+gateway_df["time_original"] = gateway_df["time"].copy()
+
+
+# ============================================================
+# 7. ROBUST TIMESTAMP CONVERSION
+# ============================================================
+
+# Original timestamp example:
+# Thu Sep 11 2025 13:52:36 GMT+0000
+# (Coordinated Universal Time)
+
+time_clean = (
+    gateway_df["time"]
+    .astype(str)
+    .str.replace(
+        r"\s*\([^)]*\)\s*$",
+        "",
+        regex=True
+    )
+    .str.strip()
+)
+
+# Parse the original timestamp format.
+parsed_time = pd.to_datetime(
+    time_clean,
+    format="%a %b %d %Y %H:%M:%S GMT%z",
+    errors="coerce",
+    utc=True
+)
+
+# Fallback for any alternative timestamp formats.
+failed_mask = parsed_time.isna()
+
+if failed_mask.any():
+
+    fallback_time = pd.to_datetime(
+        time_clean.loc[failed_mask],
+        errors="coerce",
+        utc=True
+    )
+
+    parsed_time.loc[failed_mask] = fallback_time
+
+gateway_df["time"] = parsed_time
+
+print("\nTIMESTAMP VALIDATION")
+print("-" * 60)
+
+print("Total timestamps:", len(gateway_df))
+print("Successfully parsed:", gateway_df["time"].notna().sum())
+print("Failed timestamps:", gateway_df["time"].isna().sum())
+
+if gateway_df["time"].isna().any():
+
+    display(
+        gateway_df.loc[
+            gateway_df["time"].isna(),
+            ["time_original"]
+        ].head(10)
+    )
+
+    raise ValueError(
+        "Timestamp conversion failed. "
+        "Inspect the time_original column."
+    )
+
+
+# ============================================================
+# 8. NUMERICAL FEATURE CONVERSION
+# ============================================================
+
+numeric_columns = [
+    "dr",
+    "f_cnt",
+    "rx_info_snr",
+    "rx_info_rssi",
+    "rx_info_channel",
+    "rx_info_rfChain",
+    "rx_info_latitude",
+    "rx_info_longitude",
+    "rx_info_altitude",
+    "tx_info_frequency",
+    "tx_info_modulation_bandwidth",
+    "tx_info_modulation_spreadingFactor"
+]
+
+for col in numeric_columns:
+
+    if col in gateway_df.columns:
+
+        gateway_df[col] = pd.to_numeric(
+            gateway_df[col],
+            errors="coerce"
+        )
+
+
+# ============================================================
+# 9. PAYLOAD SIZE
+# ============================================================
+
+def calculate_payload_bytes(value):
+
+    if pd.isna(value):
+        return 0
+
+    hex_string = re.sub(
+        r"[^0-9a-fA-F]",
+        "",
+        str(value)
+    )
+
+    return len(hex_string) // 2
+
+
+gateway_df["payload_bytes"] = (
+    gateway_df["data"]
+    .apply(calculate_payload_bytes)
+)
+
+
+# ============================================================
+# 10. VALIDATE GATEWAY-LEVEL OBSERVATIONS
+# ============================================================
+
+# Remove only records without the essential identifiers,
+# timestamp, or gateway ID.
+#
+# Missing optional channel/RF-chain measurements are retained.
+
+gateway_df = gateway_df.dropna(
+    subset=[
+        "deduplication_id",
+        "dev_eui",
+        "time",
+        "rx_info_gatewayId"
+    ]
+).copy()
+
+gateway_df = gateway_df.reset_index(drop=True)
+
+if gateway_df.empty:
+    raise ValueError(
+        "No valid gateway-level observations remain."
+    )
+
+# Compatibility alias:
+# df always represents gateway-level observations in Block 1.
+df = gateway_df.copy()
+
+print("\nGATEWAY-LEVEL DATA VALIDATION")
+print("=" * 70)
+
+print("Original observations:", len(raw_df))
+print("Valid gateway observations:", len(gateway_df))
+
+print("Unique devices:", gateway_df["dev_eui"].nunique())
+
+print(
+    "Unique uplink events:",
+    gateway_df["deduplication_id"].nunique()
+)
+
+print(
+    "Unique gateways:",
+    gateway_df["rx_info_gatewayId"].nunique()
+)
+
+print("Missing SNR:", gateway_df["rx_info_snr"].isna().sum())
+print("Missing RSSI:", gateway_df["rx_info_rssi"].isna().sum())
+print("Missing channel:", gateway_df["rx_info_channel"].isna().sum())
+
+display(gateway_df.head())
+
+
+# ============================================================
+# 11. DUPLICATE RECEPTION VALIDATION
+# ============================================================
+
+# A repeated event ID across different gateways is expected.
+# Only the same event-device-gateway combination is a duplicate.
+
+duplicate_mask = gateway_df.duplicated(
+    subset=[
+        "deduplication_id",
+        "dev_eui",
+        "rx_info_gatewayId"
+    ],
+    keep="first"
+)
+
+print("\nDUPLICATE RECEPTION VALIDATION")
+print("-" * 60)
+
+print(
+    "Repeated event-device-gateway combinations:",
+    duplicate_mask.sum()
+)
+
+# Remove only repeated copies of the same gateway reception.
+if duplicate_mask.any():
+
+    gateway_df = gateway_df.loc[
+        ~duplicate_mask
+    ].reset_index(drop=True)
+
+# Refresh the compatibility alias.
+df = gateway_df.copy()
+
+
+# ============================================================
+# 12. EXTRACT UNIQUE LORAWAN UPLINK EVENTS
+# ============================================================
+
+# One unique event is identified by:
+# (deduplication_id, dev_eui)
+#
+# All gateway-level measurements are retained in the
+# "gateway_measurements" field.
+#
+# The strongest-SNR gateway is selected only as a
+# representative event-level measurement.
+
+event_records = []
+
+for (dedup_id, device_id), group in gateway_df.groupby(
+    ["deduplication_id", "dev_eui"],
+    sort=False,
+    dropna=False
+):
+
+    group = group.sort_values("time")
+
+    gateway_measurements = []
+
+    for _, row in group.iterrows():
+
+        gateway_measurements.append({
+
+            "gateway_id": row["rx_info_gatewayId"],
+
+            "snr": row["rx_info_snr"],
+
+            "rssi": row["rx_info_rssi"],
+
+            "latitude": row["rx_info_latitude"],
+
+            "longitude": row["rx_info_longitude"],
+
+            "altitude": row["rx_info_altitude"]
+
+        })
+
+    # Select the strongest valid SNR reception.
+    valid_snr = group.dropna(
+        subset=["rx_info_snr"]
+    )
+
+    if not valid_snr.empty:
+
+        best_gateway = valid_snr.loc[
+            valid_snr["rx_info_snr"].idxmax()
+        ]
+
+    else:
+
+        best_gateway = group.iloc[0]
+
+    event_records.append({
+
+        "deduplication_id": dedup_id,
+
+        "device": device_id,
+
+        "time": group["time"].min(),
+
+        "f_cnt": group["f_cnt"].iloc[0],
+
+        "dr": group["dr"].iloc[0],
+
+        "snr": best_gateway["rx_info_snr"],
+
+        "rssi": best_gateway["rx_info_rssi"],
+
+        "spreading_factor":
+            group["tx_info_modulation_spreadingFactor"].iloc[0],
+
+        "bandwidth":
+            group["tx_info_modulation_bandwidth"].iloc[0],
+
+        "frequency":
+            group["tx_info_frequency"].iloc[0],
+
+        "code_rate":
+            group["tx_info_modulation_codeRate"].iloc[0],
+
+        "payload_bytes":
+            group["payload_bytes"].iloc[0],
+
+        "gateway_count":
+            group["rx_info_gatewayId"].nunique(),
+
+        "gateway_measurements":
+            gateway_measurements
+
+    })
+
+
+# ============================================================
+# 13. CREATE EVENT-LEVEL DATASET
+# ============================================================
+
+event_df = pd.DataFrame(event_records)
+
+if event_df.empty:
+
+    raise ValueError(
+        "Event extraction failed: event_df is empty."
+    )
+
+event_df = event_df.sort_values(
+    ["device", "time"]
+).reset_index(drop=True)
+
+# Compatibility alias for existing code using events.
+events = event_df.copy()
+
+
+# ============================================================
+# 14. EVENT-LEVEL VALIDATION
+# ============================================================
+
+print("\nUNIQUE UPLINK EVENT VALIDATION")
+print("=" * 70)
+
+print("Gateway receptions:", len(gateway_df))
+print("Unique uplink events:", len(event_df))
+print("Unique devices:", event_df["device"].nunique())
+
+print(
+    "Unique gateways:",
+    gateway_df["rx_info_gatewayId"].nunique()
+)
+
+print("\nGateway count per event:")
+
+print(
+    event_df["gateway_count"]
+    .value_counts()
+    .sort_index()
+)
+
+print("\nRepresentative SNR statistics:")
+
+print(event_df["snr"].describe())
+
+print("\nRepresentative RSSI statistics:")
+
+print(event_df["rssi"].describe())
+
+print("\nSpreading factor distribution:")
+
+print(
+    event_df["spreading_factor"]
+    .value_counts(dropna=False)
+)
+
+display(
+    event_df.drop(
+        columns=["gateway_measurements"]
+    ).head()
+)
+
+
+# ============================================================
+# 15. DATASET INTEGRITY CHECKS
+# ============================================================
+
+assert len(raw_df) > 0, \
+    "Original dataset is empty."
+
+assert len(gateway_df) > 0, \
+    "Gateway-level dataset is empty."
+
+assert len(event_df) > 0, \
+    "Event-level dataset is empty."
+
+assert gateway_df["time"].notna().all(), \
+    "Invalid timestamps remain."
+
+assert gateway_df["deduplication_id"].notna().all(), \
+    "Missing event identifiers remain."
+
+assert gateway_df["dev_eui"].notna().all(), \
+    "Missing device identifiers remain."
+
+assert gateway_df["rx_info_gatewayId"].notna().all(), \
+    "Missing gateway identifiers remain."
+
+assert not gateway_df.duplicated(
+    subset=[
+        "deduplication_id",
+        "dev_eui",
+        "rx_info_gatewayId"
+    ]
+).any(), \
+    "Duplicate gateway receptions remain."
+
+assert event_df["deduplication_id"].nunique() == len(event_df), \
+    "Duplicate unique uplink events detected."
+
+
+# ============================================================
+# 16. SAVE PREPROCESSED DATASETS
+# ============================================================
+
+# Gateway-level observations: all retained receptions.
+gateway_df.to_csv(
+    OUTPUT_DIR / "gateway_reception_observations.csv",
+    index=False
+)
+
+# Event-level observations: one row per unique uplink.
+event_df.drop(
+    columns=["gateway_measurements"]
+).to_csv(
+    OUTPUT_DIR / "unique_uplink_events.csv",
+    index=False
+)
+
+# Separate gateway measurements for each uplink event.
+gateway_measurements_df = gateway_df[
+    [
+        "deduplication_id",
+        "dev_eui",
+        "time",
+        "rx_info_gatewayId",
+        "rx_info_snr",
+        "rx_info_rssi",
+        "rx_info_latitude",
+        "rx_info_longitude",
+        "rx_info_altitude"
+    ]
+].copy()
+
+gateway_measurements_df.to_csv(
+    OUTPUT_DIR / "gateway_measurements.csv",
+    index=False
+)
+
+print("\nAll preprocessed datasets saved successfully.")
+
+
+# ============================================================
+# 17. COMPUTATIONAL DEVICE
+# ============================================================
+
+DEVICE = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+print("\nPyTorch version:", torch.__version__)
+print("Computational device:", DEVICE)
+
+if torch.cuda.is_available():
+
+    print(
+        "GPU:",
+        torch.cuda.get_device_name(0)
+    )
+
+
+# ============================================================
+# 18. REPRODUCIBILITY CONFIGURATION
+# ============================================================
+
+SEED = 100
+
+random.seed(SEED)
+
+np.random.seed(SEED)
+
+torch.manual_seed(SEED)
+
+if torch.cuda.is_available():
+
+    torch.cuda.manual_seed_all(SEED)
+
+
+# ============================================================
+# 19. IDDPG AND BASELINE CONFIGURATION
+# ============================================================
+
+STATE_DIM = 12
+
+ACTION_DIM = 3
+
+HIDDEN_DIM = 256
+
+TRAIN_EPISODES = 500
+
+STEPS_PER_EPISODE = 128
+
+N_EVALUATION = 1000
+
+REPLAY_CAPACITY = 100_000
+
+BATCH_SIZE = 128
+
+GAMMA = 0.99
+
+TAU = 0.005
+
+ACTOR_LR = 1e-4
+
+CRITIC_LR = 1e-4
+
+UPDATE_EVERY = 2
+
+WARMUP_STEPS = 500
+
+
+# ============================================================
+# 20. PPO CONFIGURATION
+# ============================================================
+
+PPO_CLIP = 0.2
+
+PPO_EPOCHS = 10
+
+GAE_LAMBDA = 0.95
+
+
+# ============================================================
+# 21. SAC CONFIGURATION
+# ============================================================
+
+SAC_INITIAL_ALPHA = 0.2
+
+
+# ============================================================
+# 22. META-LEARNING CONFIGURATION
+# ============================================================
+
+META_INNER_LR = 1e-4
+
+META_OUTER_LR = 0.05
+
+META_INNER_STEPS = 3
+
+
+# ============================================================
+# 23. LORAWAN ENVIRONMENT CONFIGURATION
+# ============================================================
+
+SNR_THRESHOLD = -10.0
+
+RSSI_THRESHOLD = -120.0
+
+MAX_LATENCY_MS = 15.0
+
+TX_POWER_W = 0.1
+
+PA_EFFICIENCY = 0.35
+
+
+# ============================================================
+# 24. REWARD WEIGHTS
+# ============================================================
+
+REWARD_WEIGHTS = {
+
+    "handover": 0.25,
+
+    "drop": 0.20,
+
+    "constraint": 0.15,
+
+    "snr": 0.15,
+
+    "rate": 0.10,
+
+    "latency": 0.075,
+
+    "energy": 0.075
+
+}
+
+
+# ============================================================
+# 25. BASELINE MODELS
+# ============================================================
+
+MODELS = [
+
+    "IDDPG (Ours)",
+
+    "DDPG",
+
+    "SAC",
+
+    "PPO",
+
+    "MADDPG",
+
+    "Meta"
+
+]
+
+COLORS = {
+
+    "IDDPG (Ours)": "red",
+
+    "DDPG": "black",
+
+    "SAC": "blue",
+
+    "PPO": "purple",
+
+    "MADDPG": "green",
+
+    "Meta": "darkorange"
+
+}
+
+MARKERS = {
+
+    "IDDPG (Ours)": "o",
+
+    "DDPG": "s",
+
+    "SAC": "^",
+
+    "PPO": "D",
+
+    "MADDPG": "v",
+
+    "Meta": "P"
+
+}
+
+
+# ============================================================
+# 26. PUBLICATION PLOTTING CONFIGURATION
+# ============================================================
+
+plt.rcParams.update({
+
+    "font.family": "Times New Roman",
+
+    "font.size": 19,
+
+    "axes.labelsize": 20,
+
+    "xtick.labelsize": 17,
+
+    "ytick.labelsize": 17,
+
+    "legend.fontsize": 14,
+
+    "axes.linewidth": 1.5,
+
+    "lines.linewidth": 2.2,
+
+    "savefig.dpi": 600,
+
+    "figure.dpi": 150,
+
+    "axes.grid": True,
+
+    "grid.linestyle": "--",
+
+    "grid.alpha": 0.35,
+
+    "ps.fonttype": 42,
+
+    "pdf.fonttype": 42
+
+})
+
+
+# ============================================================
+# 27. FINAL INITIALIZATION REPORT
+# ============================================================
+
+print("\n" + "=" * 70)
+
+print("BLOCK 1 INITIALIZATION COMPLETED SUCCESSFULLY")
+
+print("=" * 70)
+
+print("Original dataset:", raw_df.shape)
+
+print("Gateway-level dataset:", gateway_df.shape)
+
+print("Unique uplink events:", event_df.shape)
+
+print("Unique devices:", event_df["device"].nunique())
+
+print(
+    "Unique gateways:",
+    gateway_df["rx_info_gatewayId"].nunique()
+)
+
+print("State dimension:", STATE_DIM)
+
+print("Action dimension:", ACTION_DIM)
+
+print("Training episodes:", TRAIN_EPISODES)
+
+print("Evaluation episodes:", N_EVALUATION)
+
+print("Models:", MODELS)
+
+print("Computational device:", DEVICE)
+
+print("Output directory:", OUTPUT_DIR)
+
+print("=" * 70)
+
+
+# ============================================================
+# 28. CANONICAL DATASET VARIABLES
+# ============================================================
+
+# raw_df       = untouched original CSV
+# original_df  = compatibility copy of original CSV
+# gateway_df   = validated gateway-level receptions
+# df           = compatibility copy of gateway_df
+# event_df     = one row per unique uplink event
+# events       = compatibility copy of event_df
+
+print("\nCANONICAL DATA VARIABLES")
+
+print("raw_df:", raw_df.shape)
+
+print("original_df:", original_df.shape)
+
+print("gateway_df:", gateway_df.shape)
+
+print("df:", df.shape)
+
+print("event_df:", event_df.shape)
+
+print("events:", events.shape)
+
+print("\nBlock 1 is ready for the subsequent experiment blocks.")
+
+
+
+# ============================================================
+# BLOCK 1 INTEGRITY CHECK — DO NOT OVERWRITE THESE DATASETS
+# ============================================================
+
+assert len(raw_df) == 163, f"raw_df corrupted: {raw_df.shape}"
+assert len(gateway_df) == 163, f"gateway_df corrupted: {gateway_df.shape}"
+assert len(event_df) == 41, f"event_df corrupted: {event_df.shape}"
+assert len(events) == 41, f"events corrupted: {events.shape}"
+
+print("\nBLOCK 1 DATA INTEGRITY: PASSED")
+print("raw_df:", raw_df.shape)
+print("gateway_df:", gateway_df.shape)
+print("event_df:", event_df.shape)
+print("events:", events.shape)
+
+# The subsequent experiment blocks must use event_df/events
+# for event-level learning and gateway_df for gateway analysis.
+
+assert "event_df" in globals() and len(event_df) > 1
+assert "gateway_df" in globals() and len(gateway_df) > 0
+
+DEV = DEVICE
+DATA = event_df.sort_values(["device", "time"]).reset_index(drop=True).copy()
+SNR_MIN, RSSI_MIN = float(SNR_THRESHOLD), float(RSSI_THRESHOLD)
+N_EP = int(TRAIN_EPISODES)
+N_STEP = min(int(STEPS_PER_EPISODE), len(DATA))
+EVAL_RUNS = 5
+BATCH = int(BATCH_SIZE)
+GAMMA, TAU = float(GAMMA), float(TAU)
+ADIM, SDIM = int(ACTION_DIM), int(STATE_DIM)
+
+def fnum(x, default=np.nan):
+    try:
+        x = float(x)
+        return x if np.isfinite(x) else default
+    except (TypeError, ValueError):
+        return default
+
+def candidates(row):
+    """Gateway candidates retained by Block 1 event extraction."""
+    raw = row.get("gateway_measurements", [])
+    out = []
+    if isinstance(raw, list):
+        for z in raw:
+            if isinstance(z, dict):
+                out.append({
+                    "id": str(z.get("gateway_id", "unknown")),
+                    "snr": fnum(z.get("snr")),
+                    "rssi": fnum(z.get("rssi"))
+                })
+    if not out:
+        out = [{"id": "representative",
+                "snr": fnum(row.get("snr")),
+                "rssi": fnum(row.get("rssi"))}]
+    return out
+
+def make_state(row, cs, previous=None):
+    snr = np.array([fnum(c["snr"], SNR_MIN-20) for c in cs])
+    rssi = np.array([fnum(c["rssi"], RSSI_MIN-20) for c in cs])
+    vals = [
+        np.mean(snr)/20, np.std(snr)/20, np.max(snr)/20, np.min(snr)/20,
+        np.mean(rssi)/140, np.max(rssi)/140,
+        fnum(row.get("spreading_factor"), 0)/12,
+        fnum(row.get("bandwidth"), 0)/500000,
+        fnum(row.get("dr"), 0)/6,
+        fnum(row.get("payload_bytes"), 0)/255,
+        len(cs)/8, float(previous is not None)
+    ]
+    return np.nan_to_num(np.asarray(vals, np.float32), nan=0., posinf=1., neginf=-1.)
+
+class LoRaDecisionEnv:
+    """Selects one observed gateway; does not fabricate radio-control effects."""
+    def __init__(self, frame):
+        self.frame = frame.reset_index(drop=True)
+        self.rng = np.random.default_rng(SEED)
+    def reset(self, random_start=True):
+        self.i = int(self.rng.integers(len(self.frame))) if random_start else 0
+        self.prev_gateway, self.prev_device = None, None
+        return self.state()
+    def state(self):
+        row = self.frame.iloc[self.i]
+        cs = candidates(row)
+        prev = self.prev_gateway if str(row["device"]) == self.prev_device else None
+        return make_state(row, cs, prev)
+    def step(self, action):
+        row = self.frame.iloc[self.i]
+        cs = candidates(row)
+        device = str(row["device"])
+        if device != self.prev_device:
+            self.prev_gateway = None
+        a = np.asarray(action, np.float32).reshape(-1)
+        rank = int(np.clip(np.floor((np.clip(a[0], -1, 1)+1)*.5*len(cs)), 0, len(cs)-1))
+        chosen = cs[rank]
+        snr, rssi = fnum(chosen["snr"]), fnum(chosen["rssi"])
+        ok = bool(np.isfinite(snr) and np.isfinite(rssi) and snr >= SNR_MIN and rssi >= RSSI_MIN)
+        any_ok = any(np.isfinite(fnum(c["snr"])) and np.isfinite(fnum(c["rssi"]))
+                     and fnum(c["snr"]) >= SNR_MIN and fnum(c["rssi"]) >= RSSI_MIN for c in cs)
+        changed = self.prev_gateway is not None and chosen["id"] != self.prev_gateway
+        attempt = bool(changed)
+        hs_success = bool(attempt and ok)
+        qos_violation = float(not ok)
+        drop_proxy = float(not any_ok)
+        reward = (1.0*float(ok)
+                  + .25*np.clip((snr-SNR_MIN)/20, -1, 1) if np.isfinite(snr) else -1.0)
+        reward += (.15*np.clip((rssi-RSSI_MIN)/40, -1, 1) if np.isfinite(rssi) else -1.0)
+        reward -= qos_violation + drop_proxy + .5*float(attempt and not hs_success)
+        info = dict(qos_violation=qos_violation,
+                    constraint_satisfaction=float(ok),
+                    bearer_drop_proxy=drop_proxy,
+                    handover_attempt=float(attempt),
+                    handover_success=float(hs_success))
+        self.prev_gateway, self.prev_device = chosen["id"], device
+        done = self.i >= len(self.frame)-1
+        self.i = 0 if done else self.i+1
+        return self.state(), float(reward), done, info
+
+# ------------------------------------------------------------------
+# BLOCK 3 — ALGORITHMS: DDPG, IDDPG/PER-LRUM, SAC, PPO, MADDPG, META
+# ------------------------------------------------------------------
+
+class MLPActor(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(SDIM, HIDDEN_DIM), nn.ReLU(),
+            nn.Linear(HIDDEN_DIM, HIDDEN_DIM), nn.ReLU(),
+            nn.Linear(HIDDEN_DIM, ADIM), nn.Tanh())
+    def forward(self, s): return self.net(s)
+
+class StochasticActor(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.body = nn.Sequential(nn.Linear(SDIM,HIDDEN_DIM),nn.ReLU(),
+                                  nn.Linear(HIDDEN_DIM,HIDDEN_DIM),nn.ReLU())
+        self.mu, self.logstd = nn.Linear(HIDDEN_DIM,ADIM), nn.Linear(HIDDEN_DIM,ADIM)
+    def forward(self,s):
+        h=self.body(s)
+        return self.mu(h), self.logstd(h).clamp(-5,2)
+
+class QNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.net=nn.Sequential(nn.Linear(SDIM+ADIM,HIDDEN_DIM),nn.ReLU(),
+            nn.Linear(HIDDEN_DIM,HIDDEN_DIM),nn.ReLU(),nn.Linear(HIDDEN_DIM,1))
+    def forward(self,s,a): return self.net(torch.cat([s,a],dim=1))
+
+class Buffer:
+    def __init__(self, cap=REPLAY_CAPACITY): self.data=deque(maxlen=cap)
+    def add(self,*x): self.data.append((np.array(x[0],np.float32),np.array(x[1],np.float32),
+        float(x[2]),np.array(x[3],np.float32),float(x[4])))
+    def __len__(self): return len(self.data)
+    def sample(self, ids=None):
+        if ids is None: ids=np.random.choice(len(self.data),BATCH,replace=False)
+        b=[self.data[i] for i in ids]
+        s,a,r,ns,d=zip(*b)
+        return (torch.tensor(np.array(s),device=DEV),torch.tensor(np.array(a),device=DEV),
+            torch.tensor(np.array(r),device=DEV).float().view(-1,1),
+            torch.tensor(np.array(ns),device=DEV),torch.tensor(np.array(d),device=DEV).float().view(-1,1))
+    def bytes(self):
+        return sum(v.nbytes if isinstance(v,np.ndarray) else 8 for z in self.data for v in z)
+
+class DDPG:
+    def __init__(self):
+        self.actor=MLPActor().to(DEV); self.at=copy.deepcopy(self.actor)
+        self.q=QNet().to(DEV); self.qt=copy.deepcopy(self.q)
+        self.ao=torch.optim.Adam(self.actor.parameters(),lr=ACTOR_LR)
+        self.qo=torch.optim.Adam(self.q.parameters(),lr=CRITIC_LR)
+        self.buf=Buffer(); self.al=[]; self.cl=[]
+    def act(self,s,explore=False):
+        with torch.no_grad(): a=self.actor(torch.tensor(s,device=DEV).float().view(1,-1)).cpu().numpy()[0]
+        if explore: a+=np.random.normal(0,.12,ADIM)
+        return np.clip(a,-1,1)
+    def update(self, ids=None, weights=None):
+        if len(self.buf)<BATCH: return np.nan,np.nan
+        s,a,r,ns,d=self.buf.sample(ids)
+        with torch.no_grad(): y=r+GAMMA*(1-d)*self.qt(ns,self.at(ns))
+        err=(self.q(s,a)-y).pow(2)
+        qloss=(err*weights).mean() if weights is not None else err.mean()
+        self.qo.zero_grad(); qloss.backward(); self.qo.step()
+        aloss=-self.q(s,self.actor(s)).mean()
+        self.ao.zero_grad(); aloss.backward(); self.ao.step()
+        with torch.no_grad():
+            for p,t in zip(self.actor.parameters(),self.at.parameters()): t.mul_(1-TAU).add_(TAU*p)
+            for p,t in zip(self.q.parameters(),self.qt.parameters()): t.mul_(1-TAU).add_(TAU*p)
+        self.al.append(aloss.item()); self.cl.append(qloss.item())
+        return aloss.item(),qloss.item()
+    def memory_bytes(self):
+        nets=[self.actor,self.at,self.q,self.qt]
+        return self.buf.bytes()+sum(p.numel()*p.element_size() for n in nets for p in n.parameters())
+
+class IDDPG(DDPG):
+    """PER + LRUM-inspired sampling; confirm these equations against your method."""
+    def __init__(self):
+        super().__init__(); self.per_alpha=.6; self.per_beta=.4; self.lrum_k=.002
+    def update(self):
+        if len(self.buf)<BATCH: return np.nan,np.nan
+        # Current absolute TD errors provide PER priorities.
+        s,a,r,ns,d=self.buf.sample(np.arange(len(self.buf)))
+        with torch.no_grad():
+            td=(r+GAMMA*(1-d)*self.qt(ns,self.at(ns))-self.q(s,a)).abs().squeeze().cpu().numpy()
+        age=np.arange(len(td)-1,-1,-1,dtype=float)
+        p=(td+1e-5)**self.per_alpha*np.exp(-self.lrum_k*age)
+        p=p/max(p.sum(),1e-12)
+        ids=np.random.choice(len(self.buf),BATCH,replace=True,p=p)
+        w=(len(self.buf)*p[ids])**(-self.per_beta); w=w/max(w.max(),1e-12)
+        weights=torch.tensor(w,device=DEV,dtype=torch.float32).view(-1,1)
+        return super().update(ids,weights)
+
+class SAC:
+    def __init__(self):
+        self.actor=StochasticActor().to(DEV)
+        self.q1,self.q2=QNet().to(DEV),QNet().to(DEV)
+        self.t1,self.t2=copy.deepcopy(self.q1),copy.deepcopy(self.q2)
+        self.ao=torch.optim.Adam(self.actor.parameters(),lr=ACTOR_LR)
+        self.o1=torch.optim.Adam(self.q1.parameters(),lr=CRITIC_LR)
+        self.o2=torch.optim.Adam(self.q2.parameters(),lr=CRITIC_LR)
+        self.buf=Buffer(); self.al=[]; self.cl=[]; self.alpha=float(SAC_INITIAL_ALPHA)
+    def act(self,s,explore=False):
+        x=torch.tensor(s,device=DEV).float().view(1,-1)
+        with torch.no_grad():
+            mu,ls=self.actor(x); z=Normal(mu,ls.exp()).sample() if explore else mu
+        return torch.tanh(z).cpu().numpy()[0]
+    def update(self):
+        if len(self.buf)<BATCH:return np.nan,np.nan
+        s,a,r,ns,d=self.buf.sample()
+        with torch.no_grad():
+            mu,ls=self.actor(ns); z=Normal(mu,ls.exp()).rsample(); na=torch.tanh(z)
+            lp=(Normal(mu,ls.exp()).log_prob(z)-torch.log(1-na.pow(2)+1e-6)).sum(1,keepdim=True)
+            y=r+GAMMA*(1-d)*(torch.minimum(self.t1(ns,na),self.t2(ns,na))-self.alpha*lp)
+        l1=F.mse_loss(self.q1(s,a),y); l2=F.mse_loss(self.q2(s,a),y)
+        self.o1.zero_grad();l1.backward();self.o1.step()
+        self.o2.zero_grad();l2.backward();self.o2.step()
+        mu,ls=self.actor(s); z=Normal(mu,ls.exp()).rsample(); na=torch.tanh(z)
+        lp=(Normal(mu,ls.exp()).log_prob(z)-torch.log(1-na.pow(2)+1e-6)).sum(1,keepdim=True)
+        la=(self.alpha*lp-torch.minimum(self.q1(s,na),self.q2(s,na))).mean()
+        self.ao.zero_grad();la.backward();self.ao.step()
+        with torch.no_grad():
+            for p,t in zip(self.q1.parameters(),self.t1.parameters()):t.mul_(1-TAU).add_(TAU*p)
+            for p,t in zip(self.q2.parameters(),self.t2.parameters()):t.mul_(1-TAU).add_(TAU*p)
+        self.al.append(la.item());self.cl.append(((l1+l2)/2).item())
+        return la.item(),((l1+l2)/2).item()
+    def memory_bytes(self):
+        nets=[self.actor,self.q1,self.q2,self.t1,self.t2]
+        return self.buf.bytes()+sum(p.numel()*p.element_size() for n in nets for p in n.parameters())
+
+class PPO:
+    def __init__(self):
+        self.actor=StochasticActor().to(DEV)
+        self.v=nn.Sequential(nn.Linear(SDIM,HIDDEN_DIM),nn.Tanh(),nn.Linear(HIDDEN_DIM,1)).to(DEV)
+        self.opt=torch.optim.Adam(list(self.actor.parameters())+list(self.v.parameters()),lr=ACTOR_LR)
+        self.roll=[];self.al=[];self.cl=[]
+    def act(self,s,explore=False):
+        x=torch.tensor(s,device=DEV).float().view(1,-1)
+        with torch.no_grad():
+            mu,ls=self.actor(x); z=Normal(mu,ls.exp()).sample() if explore else mu
+            a=torch.tanh(z); lp=(Normal(mu,ls.exp()).log_prob(z)-torch.log(1-a.pow(2)+1e-6)).sum()
+        return a.cpu().numpy()[0],float(lp.item())
+    def update(self):
+        if len(self.roll)<2:return np.nan,np.nan
+        s,a,r,ns,d,oldlp=zip(*self.roll);self.roll=[]
+        s=torch.tensor(np.array(s),device=DEV);a=torch.tensor(np.array(a),device=DEV)
+        r=torch.tensor(r,device=DEV).float().view(-1,1);ns=torch.tensor(np.array(ns),device=DEV)
+        d=torch.tensor(d,device=DEV).float().view(-1,1);old=torch.tensor(oldlp,device=DEV).float().view(-1,1)
+        with torch.no_grad():
+            val=self.v(s);nv=self.v(ns);delta=r+GAMMA*(1-d)*nv-val
+            adv=torch.zeros_like(delta);run=0.
+            for i in reversed(range(len(r))):run=delta[i]+GAMMA*GAE_LAMBDA*(1-d[i])*run;adv[i]=run
+            ret=adv+val;adv=(adv-adv.mean())/(adv.std(unbiased=False)+1e-8)
+        als=[];cls=[]
+        for _ in range(PPO_EPOCHS):
+            mu,ls=self.actor(s);z=torch.atanh(a.clamp(-.999,.999))
+            lp=(Normal(mu,ls.exp()).log_prob(z)-torch.log(1-a.pow(2)+1e-6)).sum(1,keepdim=True)
+            ratio=torch.exp(lp-old);la=-torch.minimum(ratio*adv,torch.clamp(ratio,1-PPO_CLIP,1+PPO_CLIP)*adv).mean()
+            lc=F.mse_loss(self.v(s),ret);loss=la+.5*lc
+            self.opt.zero_grad();loss.backward();self.opt.step()
+            als.append(la.item());cls.append(lc.item())
+        self.al.append(np.mean(als));self.cl.append(np.mean(cls))
+        return self.al[-1],self.cl[-1]
+    def memory_bytes(self):
+        return sum(p.numel()*p.element_size() for n in [self.actor,self.v] for p in n.parameters())
+
+class MADDPG(DDPG):
+    """Centralized-critic single-controller proxy; not true multi-agent MADDPG."""
+
+class MetaDDPG(DDPG):
+    """DDPG with task-wise adaptation approximation; not exact MAML reproduction."""
+    def adapt(self):
+        if len(self.buf)<BATCH:return
+        # A task-specific update on a sampled event batch.
+        self.update()
+
+def make_agent(name):
+    return {"IDDPG (Ours)":IDDPG,"DDPG":DDPG,"SAC":SAC,"PPO":PPO,
+            "MADDPG":MADDPG,"Meta":MetaDDPG}[name]()
+
+# ------------------------------------------------------------------
+# BLOCK 4 — TRAINING
+# ------------------------------------------------------------------
+def infer(agent,name,state,training):
+    if name=="PPO":
+        a,lp=agent.act(state,explore=training);return a,lp
+    return agent.act(state,explore=training),None
+
+def train_model(name):
+    env=LoRaDecisionEnv(DATA);agent=make_agent(name);records=[]
+    for ep in range(1,N_EP+1):
+        s=env.reset(True);rews=[];infos=[];lat=[];als=[];cls=[]
+        for st in range(N_STEP):
+            if torch.cuda.is_available():torch.cuda.synchronize()
+            t0=time.perf_counter();a,lp=infer(agent,name,s,True)
+            if torch.cuda.is_available():torch.cuda.synchronize()
+            lat.append((time.perf_counter()-t0)*1000)
+            ns,r,done,info=env.step(a)
+            if name=="PPO":agent.roll.append((s,a,r,ns,done,lp))
+            else:agent.buf.add(s,a,r,ns,done)
+            if name=="PPO":
+                al,cl=(agent.update() if st==N_STEP-1 else (np.nan,np.nan))
+            else:
+                al,cl=agent.update()
+                if name=="Meta" and st%max(1,META_INNER_STEPS)==0:agent.adapt()
+            if np.isfinite(al):als.append(al)
+            if np.isfinite(cl):cls.append(cl)
+            rews.append(r);infos.append(info);s=ns
+            if done:s=env.reset(True)
+        attempts=sum(x["handover_attempt"] for x in infos)
+        records.append({
+            "Episode":ep,"Model":name,"Average_Reward":np.mean(rews),
+            "Actor_Loss":np.mean(als) if als else np.nan,
+            "Critic_Loss":np.mean(cls) if cls else np.nan,
+            "Memory_Usage_MB":agent.memory_bytes()/1024**2,
+            "Computational_Latency_ms":np.mean(lat),
+            "QoS_Violation_Rate":np.mean([x["qos_violation"] for x in infos]),
+            "Handover_Success_Rate":sum(x["handover_success"] for x in infos)/attempts if attempts else np.nan,
+            "Bearer_Drop_Rate":np.mean([x["bearer_drop_proxy"] for x in infos]),
+            "Constraint_Satisfaction_Rate":np.mean([x["constraint_satisfaction"] for x in infos])
+        })
+        if ep==1 or ep%10==0 or ep==N_EP:
+            print(f"{name:14s} ep {ep:4d}/{N_EP} reward={records[-1]['Average_Reward']:.3f}")
+    return pd.DataFrame(records),agent
+
+histories=[];agents={}
+for model in MODELS:
+    print("\\n"+"="*70+"\\nTRAINING "+model)
+    h,ag=train_model(model);histories.append(h);agents[model]=ag
+training_results=pd.concat(histories,ignore_index=True)
+training_results.to_csv(OUTPUT_DIR/"all_models_training_metrics.csv",index=False)
+
+# ------------------------------------------------------------------
+# BLOCK 5 — EVALUATION ON THE SAME HELD-IN EVENT LOG
+# ------------------------------------------------------------------
+# For a rigorous generalization test, replace DATA below with a
+# temporally/device-separated held-out event set.
+def evaluate(name,agent,runs=EVAL_RUNS):
+    out=[];env=LoRaDecisionEnv(DATA)
+    for run in range(1,runs+1):
+        s=env.reset(False);infos=[];lat=[]
+        for _ in range(len(DATA)):
+            if torch.cuda.is_available():torch.cuda.synchronize()
+            t0=time.perf_counter();a,_=infer(agent,name,s,False)
+            if torch.cuda.is_available():torch.cuda.synchronize()
+            lat.append((time.perf_counter()-t0)*1000)
+            s,_,done,info=env.step(a);infos.append(info)
+            if done:break
+        n=sum(x["handover_attempt"] for x in infos)
+        out.append({
+            "Evaluation_Run":run,"Model":name,
+            "Memory_Usage_MB":agent.memory_bytes()/1024**2,
+            "Computational_Latency_ms":np.mean(lat),
+            "QoS_Violation_Rate":np.mean([x["qos_violation"] for x in infos]),
+            "Handover_Success_Rate":sum(x["handover_success"] for x in infos)/n if n else np.nan,
+            "Bearer_Drop_Rate":np.mean([x["bearer_drop_proxy"] for x in infos]),
+            "Constraint_Satisfaction_Rate":np.mean([x["constraint_satisfaction"] for x in infos])
+        })
+    return pd.DataFrame(out)
+
+evaluation_results=pd.concat([evaluate(m,agents[m]) for m in MODELS],ignore_index=True)
+evaluation_results.to_csv(OUTPUT_DIR/"all_models_evaluation_runs.csv",index=False)
+
+# ------------------------------------------------------------------
+# BLOCK 6 — MEAN AND SAMPLE STD (ddof=1)
+# ------------------------------------------------------------------
+METRICS=[
+ "Memory_Usage_MB","Computational_Latency_ms","QoS_Violation_Rate",
+ "Handover_Success_Rate","Bearer_Drop_Rate","Constraint_Satisfaction_Rate"
+]
+summary=[]
+for name,g in evaluation_results.groupby("Model",sort=False):
+    row={"Model":name}
+    for metric in METRICS:
+        row[metric+"_Mean"]=g[metric].mean()
+        row[metric+"_STD"]=g[metric].std(ddof=1)
+    summary.append(row)
+evaluation_summary=pd.DataFrame(summary)
+evaluation_summary.to_csv(OUTPUT_DIR/"all_models_evaluation_summary.csv",index=False)
+display(evaluation_summary)
+
+# ------------------------------------------------------------------
+# BLOCK 7 — PUBLICATION PLOTS (a)-(f), EPS + 600-DPI PNG
+# ------------------------------------------------------------------
+PLOT_INFO=[
+ ("Memory_Usage_MB","Memory Usage (MB)","a"),
+ ("Computational_Latency_ms","Computational Latency (ms)","b"),
+ ("QoS_Violation_Rate","QoS Violation Rate","c"),
+ ("Handover_Success_Rate","Handover Success Rate","d"),
+ ("Bearer_Drop_Rate","Bearer Drop Rate (proxy)","e"),
+ ("Constraint_Satisfaction_Rate","Constraint Satisfaction Rate","f")
+]
+for metric,ylabel,panel in PLOT_INFO:
+    fig,ax=plt.subplots(figsize=(8.2,5.4))
+    for name in MODELS:
+        g=evaluation_results[evaluation_results.Model==name]
+        ax.plot(g.Evaluation_Run,g[metric],marker=MARKERS[name],
+                color=COLORS[name],linewidth=2.2,markersize=7,label=name)
+    ax.set_xlabel("Evaluation Run");ax.set_ylabel(ylabel)
+    ax.set_xticks(range(1,EVAL_RUNS+1));ax.grid(True,linestyle="--",alpha=.35)
+    ax.text(.02,.97,f"({panel})",transform=ax.transAxes,va="top",fontweight="bold")
+    ax.legend(frameon=True,ncol=2,loc="best")
+    fig.tight_layout()
+    fig.savefig(OUTPUT_DIR/f"{panel}_{metric}.eps",format="eps",bbox_inches="tight")
+    fig.savefig(OUTPUT_DIR/f"{panel}_{metric}.png",dpi=600,bbox_inches="tight")
+    plt.show();plt.close(fig)
+
+# Training curves: smoothed 15-episode moving average.
+for metric,label,filename in [
+ ("Average_Reward","Average Reward","training_reward"),
+ ("QoS_Violation_Rate","QoS Violation Rate","training_qos_violation"),
+ ("Handover_Success_Rate","Handover Success Rate","training_handover_success"),
+ ("Bearer_Drop_Rate","Bearer Drop Rate (proxy)","training_bearer_drop"),
+ ("Constraint_Satisfaction_Rate","Constraint Satisfaction Rate","training_constraint_satisfaction")
+]:
+    fig,ax=plt.subplots(figsize=(8.2,5.4))
+    for name in MODELS:
+        g=training_results[training_results.Model==name].sort_values("Episode")
+        ax.plot(g.Episode,g[metric].rolling(15,min_periods=1).mean(),
+                color=COLORS[name],linewidth=2.2,label=name)
+    ax.set_xlabel("Training Episode");ax.set_ylabel(label)
+    ax.grid(True,linestyle="--",alpha=.35);ax.legend(frameon=True,ncol=2)
+    fig.tight_layout()
+    fig.savefig(OUTPUT_DIR/f"{filename}.eps",format="eps",bbox_inches="tight")
+    fig.savefig(OUTPUT_DIR/f"{filename}.png",dpi=600,bbox_inches="tight")
+    plt.show();plt.close(fig)
+
+print("Saved training, evaluation, summary CSVs and all plots to:",OUTPUT_DIR)
+print("NOTE: HSR/BDR are proxies; inference latency is not network latency.")
+print("NOTE: MADDPG and Meta are explicitly simplified approximations.")

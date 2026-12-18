@@ -1,0 +1,3948 @@
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+FILE_N = Path(
+    r"E:\Abrokwa\PycharmProjects\pythonProject1\pythonProject3\all_models_evaluation_runsI.csv"
+)
+
+OUTPUT_DIR = FILE_N.parent / "Comparative_Model_Evaluation"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+DPI = 600
+FIGSIZE = (9, 5.5)
+
+plt.rcParams.update({
+    "font.family": "Times New Roman",
+    "font.size": 13,
+    "axes.labelsize": 22,
+    "xtick.labelsize": 12,
+    "ytick.labelsize": 12,
+    "legend.fontsize": 17,
+    "axes.linewidth": 1.2,
+    "savefig.dpi": DPI,
+    "savefig.bbox": "tight",
+    "pdf.fonttype": 42,
+    "ps.fonttype": 42
+})
+
+# ============================================================
+# 2. LOAD AND VALIDATE DATA
+# ============================================================
+
+if not FILE_N.exists():
+    raise FileNotFoundError(f"Dataset not found: {FILE_N}")
+
+df = pd.read_csv(FILE_N)
+df.columns = df.columns.str.strip()
+
+required_columns = [
+    "Evaluation_Run",
+    "Model",
+    "Memory_Usage_MB",
+    "Computational_Latency_ms",
+    "QoS_Violation_Rate",
+    "Handover_Success_Rate",
+    "Bearer_Drop_Rate",
+    "Constraint_Satisfaction_Rate"
+]
+
+missing = [c for c in required_columns if c not in df.columns]
+
+if missing:
+    raise ValueError(f"Missing required columns: {missing}")
+
+df = df.dropna(subset=["Model", "Evaluation_Run"]).copy()
+
+numeric_columns = [
+    c for c in required_columns
+    if c != "Model"
+]
+
+for col in numeric_columns:
+    df[col] = pd.to_numeric(df[col], errors="coerce")
+
+# ============================================================
+# 3. CONVERT RATE METRICS TO PERCENTAGES
+# ============================================================
+
+percentage_metrics = [
+    "QoS_Violation_Rate",
+    "Handover_Success_Rate",
+    "Bearer_Drop_Rate",
+    "Constraint_Satisfaction_Rate"
+]
+
+for metric in percentage_metrics:
+    df[metric] *= 100
+
+# ============================================================
+# 4. AUTOMATIC ALGORITHM DETECTION
+# ============================================================
+
+algorithms = df["Model"].drop_duplicates().tolist()
+
+runs = sorted(df["Evaluation_Run"].dropna().unique())
+
+print("\n" + "=" * 75)
+print("AUTOMATICALLY DETECTED ALGORITHMS")
+print("=" * 75)
+
+for i, algorithm in enumerate(algorithms, 1):
+    count = df[df["Model"] == algorithm].shape[0]
+    print(f"{i}. {algorithm:<25} | Evaluation runs: {count}")
+
+print(f"\nTotal algorithms detected: {len(algorithms)}")
+print(f"Total evaluation runs: {len(runs)}")
+
+# ============================================================
+# 5. METRIC CONFIGURATION
+# ============================================================
+
+metric_labels = {
+    "Memory_Usage_MB": {
+        "ylabel": "Memory Usage (MB)",
+        "filename": "01_Memory_Usage"
+    },
+
+    "Computational_Latency_ms": {
+        "ylabel": "Computational Latency (ms)",
+        "filename": "02_Computational_Latency"
+    },
+
+    "QoS_Violation_Rate": {
+        "ylabel": "QoS Violation Rate (%)",
+        "filename": "03_QoS_Violation"
+    },
+
+    "Handover_Success_Rate": {
+        "ylabel": "Handover Success Rate (%)",
+        "filename": "04_Handover_Success"
+    },
+
+    "Bearer_Drop_Rate": {
+        "ylabel": "Bearer Drop Rate (%)",
+        "filename": "05_Bearer_Drop"
+    },
+
+    "Constraint_Satisfaction_Rate": {
+        "ylabel": "Constraint Satisfaction Rate (%)",
+        "filename": "06_Constraint_Satisfaction"
+    }
+}
+
+# ============================================================
+# 6. ALGORITHM COLORS
+# ============================================================
+
+preferred_colors = {
+    "IDDPG (Ours)": "red",
+    "DDPG": "black",
+    "SAC": "blue",
+    "PPO": "purple",
+    "MADDPG": "green",
+    "Meta": "orange"
+}
+
+fallback_colors = plt.cm.tab10(
+    np.linspace(0, 1, max(len(algorithms), 1))
+)
+
+color_map = {
+    algorithm: preferred_colors.get(
+        algorithm, fallback_colors[i]
+    )
+    for i, algorithm in enumerate(algorithms)
+}
+
+# ============================================================
+# 7. COMPUTE MEAN AND STANDARD DEVIATION
+# ============================================================
+
+summary_output = []
+
+for metric in metric_labels:
+
+    stats = (
+        df.groupby("Model")[metric]
+        .agg(["mean", "std", "count"])
+        .reindex(algorithms)
+    )
+
+    for algorithm in algorithms:
+
+        summary_output.append({
+            "Model": algorithm,
+            "Metric": metric,
+            "Mean": stats.loc[algorithm, "mean"],
+            "STD": stats.loc[algorithm, "std"],
+            "Number_of_Runs": stats.loc[algorithm, "count"]
+        })
+
+summary_df = pd.DataFrame(summary_output)
+
+# ============================================================
+# 8. PLOT COMPARATIVE BAR CHARTS
+# ============================================================
+
+for metric, settings in metric_labels.items():
+
+    print("\n" + "=" * 85)
+    print(f"METRIC: {settings['ylabel']}")
+    print("=" * 85)
+
+    stats = (
+        df.groupby("Model")[metric]
+        .agg(["mean", "std", "count"])
+        .reindex(algorithms)
+    )
+
+    # --------------------------------------------------------
+    # Print mean and standard deviation
+    # --------------------------------------------------------
+
+    print(
+        f"\n{'Algorithm':<25}"
+        f"{'Mean':>18}"
+        f"{'STD':>18}"
+        f"{'Runs':>12}"
+    )
+
+    print("-" * 73)
+
+    for algorithm in algorithms:
+
+        mean_value = stats.loc[algorithm, "mean"]
+        std_value = stats.loc[algorithm, "std"]
+        count = stats.loc[algorithm, "count"]
+
+        std_value = 0.0 if pd.isna(std_value) else std_value
+
+        print(
+            f"{algorithm:<25}"
+            f"{mean_value:>18.6f}"
+            f"{std_value:>18.6f}"
+            f"{int(count):>12}"
+        )
+
+    # --------------------------------------------------------
+    # Prepare bar chart
+    # --------------------------------------------------------
+
+    means = stats["mean"].values
+    stds = stats["std"].fillna(0).values
+    x = np.arange(len(algorithms))
+
+    fig, ax = plt.subplots(figsize=FIGSIZE)
+
+    bars = ax.bar(
+        x,
+        means,
+        yerr=stds,
+        capsize=5,
+        width=0.65,
+        color=[color_map[a] for a in algorithms],
+        edgecolor="black",
+        linewidth=1.0,
+        error_kw={"elinewidth": 1.3, "capthick": 1.3}
+    )
+
+    # --------------------------------------------------------
+    # Axis formatting
+    # --------------------------------------------------------
+
+    ax.set_ylabel(settings["ylabel"])
+    ax.set_xlabel("Models")
+
+    ax.set_xticks([])
+    ax.tick_params(axis="x", bottom=False, labelbottom=False)
+
+    ax.grid(
+        axis="y",
+        linestyle="--",
+        linewidth=0.6,
+        alpha=0.5
+    )
+    ax.set_axisbelow(True)
+
+    upper = np.nanmax(means + stds)
+
+    if np.isfinite(upper):
+        ax.set_ylim(0, upper * 1.22 if upper > 0 else 1)
+
+    # --------------------------------------------------------
+    # Numerical labels
+    # --------------------------------------------------------
+
+    for bar, mean, std in zip(bars, means, stds):
+        if not np.isfinite(mean):
+            continue
+
+        ax.annotate(
+            f"{mean:.3f}",
+            xy=(bar.get_x() + bar.get_width() / 2, mean + std),
+            xytext=(0, 5),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=10
+        )
+
+    # --------------------------------------------------------
+    # Boxed axes
+    # --------------------------------------------------------
+
+    for spine in ax.spines.values():
+        spine.set_visible(True)
+        spine.set_linewidth(1.2)
+
+    ax.tick_params(
+        axis="y",
+        direction="in",
+        width=1.0,
+        length=4
+    )
+
+    # --------------------------------------------------------
+    # Legend above the figure
+    # --------------------------------------------------------
+
+    ax.legend(
+        handles=bars,
+        labels=algorithms,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.02),
+        ncol=len(algorithms),
+        frameon=True,
+        edgecolor="black",
+        fancybox=False,
+        fontsize=18,
+        columnspacing=1.0,
+        handlelength=1.2
+    )
+
+    plt.tight_layout()
+
+    # --------------------------------------------------------
+    # Save EPS and PNG
+    # --------------------------------------------------------
+
+    filename = settings["filename"]
+
+    fig.savefig(
+        OUTPUT_DIR / f"{filename}.eps",
+        format="eps",
+        dpi=DPI
+    )
+
+    fig.savefig(
+        OUTPUT_DIR / f"{filename}.png",
+        format="png",
+        dpi=DPI
+    )
+
+    plt.show()
+    plt.close(fig)
+
+    print(f"\nPlot saved: {filename}.eps and {filename}.png")
+
+# ============================================================
+# 9. EXPORT SUMMARY STATISTICS
+# ============================================================
+
+summary_df.to_csv(
+    OUTPUT_DIR / "All_Models_Mean_STD_Summary.csv",
+    index=False
+)
+
+summary_df.pivot(
+    index="Model",
+    columns="Metric",
+    values="Mean"
+).to_csv(
+    OUTPUT_DIR / "All_Models_Mean_Summary.csv"
+)
+
+print("\n" + "=" * 85)
+print("EVALUATION COMPLETED SUCCESSFULLY")
+print("=" * 85)
+
+print(f"Algorithms evaluated: {len(algorithms)}")
+print(f"Evaluation runs: {len(runs)}")
+print(f"Metrics plotted: {len(metric_labels)}")
+print(f"Output directory: {OUTPUT_DIR}")
+print("Formats: EPS + PNG (600 DPI)")
+print("Summary statistics exported to CSV.")
+
+
+
+
+
+
+
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+FILE_N = Path(
+    r"E:\Abrokwa\PycharmProjects\pythonProject1\pythonProject3\all_models_evaluation_runsB.csv"
+)
+
+OUTPUT_DIR = FILE_N.parent / "Comparative_Model_Evaluation"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+DPI = 600
+FIGSIZE = (10, 5.5)
+
+# ============================================================
+# 2. PLOT FORMATTING
+# ============================================================
+
+plt.rcParams.update({
+    "font.family": "Times New Roman",
+    "font.size": 13,
+    "axes.labelsize": 20,
+    "axes.labelweight": "normal",
+    "xtick.labelsize": 13,
+    "ytick.labelsize": 13,
+    "legend.fontsize": 14,
+    "axes.linewidth": 1.2,
+    "savefig.dpi": DPI,
+    "savefig.bbox": "tight",
+    "pdf.fonttype": 42,
+    "ps.fonttype": 42
+})
+
+# ============================================================
+# 3. LOAD DATASET
+# ============================================================
+
+if not FILE_N.exists():
+    raise FileNotFoundError(f"Dataset not found: {FILE_N}")
+
+df = pd.read_csv(FILE_N)
+
+print("\nDataset loaded successfully.")
+print(f"Dataset shape: {df.shape}")
+
+# ============================================================
+# 4. VERIFY REQUIRED COLUMNS
+# ============================================================
+
+required_columns = [
+    "Users",
+    "Model",
+    "Memory_Usage_MB",
+    "Computational_Latency_ms",
+    "QoS_Violation_Rate",
+    "Handover_Success_Rate",
+    "Bearer_Drop_Rate",
+    "Constraint_Satisfaction_Rate"
+]
+
+missing_columns = [
+    col for col in required_columns
+    if col not in df.columns
+]
+
+if missing_columns:
+    raise ValueError(
+        f"Missing required columns: {missing_columns}"
+    )
+
+# ============================================================
+# 5. DATA PREPROCESSING
+# ============================================================
+
+numeric_columns = [
+    "Users",
+    "Memory_Usage_MB",
+    "Computational_Latency_ms",
+    "QoS_Violation_Rate",
+    "Handover_Success_Rate",
+    "Bearer_Drop_Rate",
+    "Constraint_Satisfaction_Rate"
+]
+
+for col in numeric_columns:
+    df[col] = pd.to_numeric(df[col], errors="coerce")
+
+df["Model"] = df["Model"].astype(str).str.strip()
+
+df = df.dropna(
+    subset=["Users", "Model"]
+)
+
+# Remove invalid model names
+df = df[df["Model"] != ""]
+
+# ============================================================
+# 6. DETECT MODELS AND USER GROUPS
+# ============================================================
+
+algorithms = df["Model"].drop_duplicates().tolist()
+
+users = sorted(
+    df["Users"].dropna().unique()
+)
+
+if not algorithms or not users:
+    raise ValueError("No valid models or user groups were detected.")
+
+print("\nDetected models:")
+for model in algorithms:
+    print(f"  - {model}")
+
+print("\nDetected user groups:")
+print(users)
+
+print(f"\nTotal models: {len(algorithms)}")
+print(f"Total user groups: {len(users)}")
+
+# ============================================================
+# 7. METRIC DEFINITIONS
+# ============================================================
+
+metric_labels = {
+    "Memory_Usage_MB": {
+        "ylabel": "Memory Usage (MB)",
+        "filename": "Memory_Usage"
+    },
+
+    "Computational_Latency_ms": {
+        "ylabel": "Computational Latency (ms)",
+        "filename": "Computational_Latency"
+    },
+
+    "QoS_Violation_Rate": {
+        "ylabel": "QoS Violation Rate (%)",
+        "filename": "QoS_Violation_Rate"
+    },
+
+    "Handover_Success_Rate": {
+        "ylabel": "Handover Success Rate (%)",
+        "filename": "Handover_Success_Rate"
+    },
+
+    "Bearer_Drop_Rate": {
+        "ylabel": "Bearer Drop Rate (%)",
+        "filename": "Bearer_Drop_Rate"
+    },
+
+    "Constraint_Satisfaction_Rate": {
+        "ylabel": "Constraint Satisfaction Rate (%)",
+        "filename": "Constraint_Satisfaction_Rate"
+    }
+}
+
+percentage_metrics = [
+    "QoS_Violation_Rate",
+    "Handover_Success_Rate",
+    "Bearer_Drop_Rate",
+    "Constraint_Satisfaction_Rate"
+]
+
+# Convert fractional rates to percentages.
+# The original CSV is read afresh each time this script runs.
+for metric in percentage_metrics:
+
+    valid_values = df[metric].dropna()
+
+    if not valid_values.empty and valid_values.max() <= 1:
+        df[metric] *= 100
+
+# ============================================================
+# 8. MODEL COLORS
+# ============================================================
+
+preferred_colors = {
+    "IDDPG (Ours)": "red",
+    "DDPG": "black",
+    "SAC": "blue",
+    "PPO": "purple",
+    "MADDPG": "green",
+    "Meta": "orange"
+}
+
+fallback_colors = plt.cm.tab10(
+    np.linspace(0, 1, max(len(algorithms), 1))
+)
+
+color_map = {}
+
+for i, model in enumerate(algorithms):
+
+    if model in preferred_colors:
+        color_map[model] = preferred_colors[model]
+    else:
+        color_map[model] = fallback_colors[i]
+
+# ============================================================
+# 9. AGGREGATE DATA BY USER GROUP AND MODEL
+# ============================================================
+
+metrics = list(metric_labels.keys())
+
+# If multiple observations exist for the same model/user
+# combination, calculate their mean for the grouped bars.
+
+grouped = (
+    df.groupby(["Users", "Model"], as_index=False)[metrics]
+    .mean()
+)
+
+# ============================================================
+# 10. CALCULATE MEAN AND SAMPLE STD ACROSS USER GROUPS
+# ============================================================
+
+summary_records = []
+
+for model in algorithms:
+
+    model_data = (
+        grouped[grouped["Model"] == model]
+        .sort_values("Users")
+    )
+
+    for metric in metrics:
+
+        values = model_data[metric].dropna()
+
+        mean_value = values.mean()
+
+        # Sample standard deviation (ddof=1)
+        std_value = values.std(ddof=1)
+
+        summary_records.append({
+            "Model": model,
+            "Metric": metric,
+            "Mean": mean_value,
+            "STD": std_value,
+            "Number_of_User_Groups": len(values)
+        })
+
+summary_df = pd.DataFrame(summary_records)
+
+# ============================================================
+# 11. PRINT MEAN AND STD
+# ============================================================
+
+print("\n")
+print("=" * 100)
+print("MODEL PERFORMANCE: MEAN AND STANDARD DEVIATION")
+print("=" * 100)
+
+for model in algorithms:
+
+    print(f"\nMODEL: {model}")
+    print("-" * 90)
+
+    model_summary = summary_df[
+        summary_df["Model"] == model
+    ]
+
+    for _, row in model_summary.iterrows():
+
+        metric = row["Metric"]
+        ylabel = metric_labels[metric]["ylabel"]
+
+        mean_value = row["Mean"]
+        std_value = row["STD"]
+
+        if pd.isna(std_value):
+            std_text = "N/A (only one user group)"
+        else:
+            std_text = f"{std_value:.6f}"
+
+        print(
+            f"{ylabel:<38} "
+            f"Mean = {mean_value:.6f} | "
+            f"STD = {std_text}"
+        )
+
+print("\n" + "=" * 100)
+
+# ============================================================
+# 12. EXPORT SUMMARY STATISTICS
+# ============================================================
+
+summary_df.to_csv(
+    OUTPUT_DIR / "Model_Mean_STD_Across_User_Groups.csv",
+    index=False
+)
+
+# Also export the aggregated measurements for each user group.
+grouped.to_csv(
+    OUTPUT_DIR / "Model_Performance_By_User_Group.csv",
+    index=False
+)
+
+# ============================================================
+# 13. GROUPED BAR CHARTS
+# ============================================================
+
+n_models = len(algorithms)
+n_users = len(users)
+
+x = np.arange(n_users)
+
+# Total width occupied by all model bars in each user group.
+total_group_width = 0.80
+
+bar_width = total_group_width / n_models
+
+for metric, settings in metric_labels.items():
+
+    fig, ax = plt.subplots(figsize=FIGSIZE)
+
+    # --------------------------------------------------------
+    # Plot each model across all user groups
+    # --------------------------------------------------------
+
+    for i, model in enumerate(algorithms):
+
+        model_data = (
+            grouped[grouped["Model"] == model]
+            .set_index("Users")
+            .reindex(users)
+        )
+
+        values = model_data[metric].to_numpy(dtype=float)
+
+        positions = (
+            x
+            - total_group_width / 2
+            + bar_width / 2
+            + i * bar_width
+        )
+
+        ax.bar(
+            positions,
+            values,
+            width=bar_width,
+            color=color_map[model],
+            edgecolor="black",
+            linewidth=1.0,
+            label=model
+        )
+
+    # --------------------------------------------------------
+    # Axis formatting
+    # --------------------------------------------------------
+
+    ax.set_ylabel(settings["ylabel"])
+
+    ax.set_xlabel("Number of Users")
+
+    ax.set_xticks(x)
+
+    ax.set_xticklabels(
+        [str(int(u)) for u in users]
+    )
+
+    ax.grid(
+        axis="y",
+        linestyle="--",
+        linewidth=0.6,
+        alpha=0.5
+    )
+
+    ax.set_axisbelow(True)
+
+    # Nonnegative y-axis
+    all_values = grouped[metric].dropna()
+
+    if not all_values.empty:
+
+        upper = all_values.max()
+
+        ax.set_ylim(
+            bottom=0,
+            top=upper * 1.20 if upper > 0 else 1
+        )
+
+    # --------------------------------------------------------
+    # Boxed axes
+    # --------------------------------------------------------
+
+    for spine in ax.spines.values():
+
+        spine.set_visible(True)
+        spine.set_linewidth(1.2)
+
+    ax.tick_params(
+        axis="both",
+        direction="in",
+        width=1.0,
+        length=4
+    )
+
+    # --------------------------------------------------------
+    # Legend above the figure
+    # --------------------------------------------------------
+
+    ax.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.02),
+        ncol=min(n_models, 6),
+        frameon=True,
+        edgecolor="black",
+        fancybox=False,
+        fontsize=14,
+        columnspacing=1.0,
+        handlelength=1.2
+    )
+
+    # --------------------------------------------------------
+    # Save figures
+    # --------------------------------------------------------
+
+    plt.tight_layout()
+
+    filename = settings["filename"]
+
+    fig.savefig(
+        OUTPUT_DIR / f"{filename}.eps",
+        format="eps",
+        bbox_inches="tight"
+    )
+
+    fig.savefig(
+        OUTPUT_DIR / f"{filename}.png",
+        dpi=DPI,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+# ============================================================
+# 14. FINAL OUTPUT
+# ============================================================
+
+print("\n" + "=" * 100)
+print("EXPERIMENTAL EVALUATION COMPLETED")
+print("=" * 100)
+
+print(f"\nOutput directory: {OUTPUT_DIR}")
+
+print("\nGenerated files:")
+
+print("1. Model_Mean_STD_Across_User_Groups.csv")
+print("2. Model_Performance_By_User_Group.csv")
+
+for settings in metric_labels.values():
+
+    filename = settings["filename"]
+
+    print(f"3. {filename}.eps")
+    print(f"4. {filename}.png")
+
+print("\nAll six metric plots and summary statistics generated successfully.")
+
+
+
+
+
+
+
+
+
+
+
+
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+FILE_N = Path(
+    r"E:\Abrokwa\PycharmProjects\pythonProject1\pythonProject3\all_models_evaluation_runs.csv"
+)
+
+OUTPUT_DIR = FILE_N.parent / "IEEE_Grouped_Bar_Charts"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+DPI = 600
+FIGSIZE = (10, 6)
+
+plt.rcParams.update({
+    "font.family": "Times New Roman",
+    "font.size": 13,
+    "axes.labelsize": 20,
+    "xtick.labelsize": 13,
+    "ytick.labelsize": 13,
+    "legend.fontsize": 17,
+    "axes.linewidth": 1.2,
+    "pdf.fonttype": 42,
+    "ps.fonttype": 42,
+    "savefig.dpi": DPI,
+    "savefig.bbox": "tight"
+})
+
+# ============================================================
+# 2. LOAD AND VALIDATE DATA
+# ============================================================
+
+df = pd.read_csv(FILE_N)
+
+df.columns = df.columns.str.strip()
+
+required = [
+    "Evaluation_Run",
+    "Model",
+    "Memory_Usage_MB",
+    "Computational_Latency_ms",
+    "QoS_Violation_Rate",
+    "Handover_Success_Rate",
+    "Bearer_Drop_Rate",
+    "Constraint_Satisfaction_Rate"
+]
+
+missing = [c for c in required if c not in df.columns]
+
+if missing:
+    raise ValueError(f"Missing columns: {missing}")
+
+df["Evaluation_Run"] = pd.to_numeric(
+    df["Evaluation_Run"], errors="coerce"
+)
+
+df = df.dropna(
+    subset=["Evaluation_Run", "Model"]
+).copy()
+
+metrics = required[2:]
+
+for metric in metrics:
+    df[metric] = pd.to_numeric(
+        df[metric], errors="coerce"
+    )
+
+# Ensure unique algorithm/run observations
+if df.duplicated(
+    subset=["Evaluation_Run", "Model"]
+).any():
+    raise ValueError(
+        "Duplicate algorithm/run records found. "
+        "Resolve these before plotting."
+    )
+percentage_metrics = [
+    "QoS_Violation_Rate",
+    "Handover_Success_Rate",
+    "Bearer_Drop_Rate",
+    "Constraint_Satisfaction_Rate"
+]
+
+for metric in percentage_metrics:
+    df[metric] = df[metric] * 100
+# ============================================================
+# 3. AUTOMATIC DETECTION
+# ============================================================
+
+algorithms = df["Model"].drop_duplicates().tolist()
+
+runs = sorted(
+    df["Evaluation_Run"].dropna().unique()
+)
+
+n_models = len(algorithms)
+n_runs = len(runs)
+
+print("\n" + "=" * 80)
+print("DETECTED EXPERIMENTAL CONFIGURATION")
+print("=" * 80)
+
+print(f"Algorithms: {algorithms}")
+print(f"Total algorithms: {n_models}")
+print(f"Evaluation runs: {runs}")
+print(f"Total evaluation runs: {n_runs}")
+
+# ============================================================
+# 4. CONSISTENT ALGORITHM COLORS
+# ============================================================
+
+preferred_colors = {
+    "IDDPG (Ours)": "#D62728",
+    "DDPG": "#222222",
+    "SAC": "#2878B5",
+    "PPO": "#9467BD",
+    "MADDPG": "#269B65",
+    "Meta": "#E69F00"
+}
+
+fallback = plt.cm.tab10(
+    np.linspace(0, 1, max(n_models, 1))
+)
+
+colors = {
+    model: preferred_colors.get(model, fallback[i])
+    for i, model in enumerate(algorithms)
+}
+
+# ============================================================
+# 5. METRIC LABELS
+# ============================================================
+
+metric_labels = {
+    "Memory_Usage_MB": (
+        "Memory Usage (MB)",
+        "01_Memory_Usage"
+    ),
+
+    "Computational_Latency_ms": (
+        "Computational Latency (ms)",
+        "02_Computational_Latency"
+    ),
+
+    "QoS_Violation_Rate": (
+        "QoS Violation Rate (%)",
+        "03_QoS_Violation"
+    ),
+
+    "Handover_Success_Rate": (
+        "Handover Success Rate (%)",
+        "04_Handover_Success"
+    ),
+
+    "Bearer_Drop_Rate": (
+        "Bearer Drop Rate (%)",
+        "05_Bearer_Drop"
+    ),
+
+    "Constraint_Satisfaction_Rate": (
+        "Constraint Satisfaction Rate (%)",
+        "06_Constraint_Satisfaction"
+    )
+}
+# ============================================================
+# 6. CALCULATE MEAN AND STD
+# ============================================================
+
+summary = []
+
+for model in algorithms:
+
+    model_data = df[df["Model"] == model]
+
+    for metric in metrics:
+
+        values = model_data[metric].dropna()
+
+        summary.append({
+            "Model": model,
+            "Metric": metric,
+            "Mean": values.mean(),
+            "STD": values.std(ddof=1),
+            "Runs": len(values)
+        })
+
+summary_df = pd.DataFrame(summary)
+
+# ============================================================
+# 7. GROUPED BAR CHARTS
+#    X-AXIS = EVALUATION RUNS
+#    BARS = ALGORITHMS
+# ============================================================
+
+for metric in metrics:
+
+    ylabel, filename = metric_labels[metric]
+
+    print("\n" + "=" * 90)
+    print(f"METRIC: {metric}")
+    print("=" * 90)
+
+    # --------------------------------------------------------
+    # Print mean and STD for each algorithm
+    # --------------------------------------------------------
+
+    stats = summary_df[
+        summary_df["Metric"] == metric
+    ]
+
+    print(
+        f"\n{'Algorithm':<25}"
+        f"{'Mean':>18}"
+        f"{'STD':>18}"
+        f"{'Runs':>10}"
+    )
+
+    print("-" * 73)
+
+    for _, row in stats.iterrows():
+
+        std = row["STD"]
+
+        if pd.isna(std):
+            std = 0.0
+
+        print(
+            f"{row['Model']:<25}"
+            f"{row['Mean']:>18.6f}"
+            f"{std:>18.6f}"
+            f"{int(row['Runs']):>10}"
+        )
+
+    # --------------------------------------------------------
+    # Initialize figure
+    # --------------------------------------------------------
+
+    fig, ax = plt.subplots(figsize=FIGSIZE)
+
+    x = np.arange(n_runs)
+
+    # Width of each model bar
+    total_width = 0.82
+    bar_width = total_width / n_models
+
+    # --------------------------------------------------------
+    # Plot all algorithms for each evaluation run
+    # --------------------------------------------------------
+
+    for i, model in enumerate(algorithms):
+
+        model_values = []
+
+        for run in runs:
+
+            selected = df.loc[
+                (df["Evaluation_Run"] == run) &
+                (df["Model"] == model),
+                metric
+            ]
+
+            model_values.append(
+                selected.iloc[0]
+                if not selected.empty
+                else np.nan
+            )
+
+        offsets = (
+            x - total_width / 2
+            + i * bar_width
+            + bar_width / 2
+        )
+
+        ax.bar(
+            offsets,
+            model_values,
+            width=bar_width * 0.92,
+            color=colors[model],
+            edgecolor="black",
+            linewidth=0.8,
+            label=model,
+            zorder=3
+        )
+
+    # --------------------------------------------------------
+    # Axis formatting
+    # --------------------------------------------------------
+
+    ax.set_xlabel("Evaluation Runs")
+    ax.set_ylabel(ylabel)
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(
+        [f"Run {int(r)}" for r in runs]
+    )
+
+    ax.set_xlim(-0.55, n_runs - 0.45)
+    ax.set_ylim(bottom=0)
+
+    ax.grid(
+        axis="y",
+        linestyle="--",
+        linewidth=0.6,
+        alpha=0.5,
+        zorder=0
+    )
+
+    ax.set_axisbelow(True)
+
+    # --------------------------------------------------------
+    # Model legend above figure
+    # --------------------------------------------------------
+
+    ax.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.02),
+        ncol=min(n_models, 6),
+        frameon=True,
+        edgecolor="black",
+        fancybox=False,
+        columnspacing=1.2,
+        handlelength=1.5
+    )
+
+    # --------------------------------------------------------
+    # IEEE-style boxed axes
+    # --------------------------------------------------------
+
+    for spine in ax.spines.values():
+        spine.set_visible(True)
+        spine.set_linewidth(1.2)
+
+    ax.tick_params(
+        axis="both",
+        direction="in",
+        width=1.0,
+        length=4
+    )
+
+    plt.tight_layout()
+
+    # --------------------------------------------------------
+    # Save EPS and PNG
+    # --------------------------------------------------------
+
+    fig.savefig(
+        OUTPUT_DIR / f"{filename}.eps",
+        format="eps",
+        dpi=DPI,
+        bbox_inches="tight"
+    )
+
+    fig.savefig(
+        OUTPUT_DIR / f"{filename}.png",
+        format="png",
+        dpi=DPI,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+    print(f"\nSaved: {filename}.eps")
+    print(f"Saved: {filename}.png")
+
+# ============================================================
+# 8. EXPORT STATISTICS
+# ============================================================
+
+summary_df.to_csv(
+    OUTPUT_DIR / "Mean_STD_Statistics.csv",
+    index=False
+)
+
+print("\n" + "=" * 80)
+print("ALL IEEE-STYLE COMPARATIVE FIGURES GENERATED")
+print("=" * 80)
+
+print(f"Algorithms: {n_models}")
+print(f"Runs: {n_runs}")
+print(f"Metrics: {len(metrics)}")
+print(f"Output: {OUTPUT_DIR}")
+
+
+
+
+
+
+
+import re
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from pathlib import Path
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+FILE_N = Path(
+    r"E:\Abrokwa\PycharmProjects\pythonProject1\pythonProject3\Training_Reward_Loss9.csv"
+)
+
+FILE_B = Path(
+    r"E:\Abrokwa\PycharmProjects\pythonProject1\pythonProject3\Training_Actor_Critic_Loss9.csv"
+)
+
+EVAL_FILE = Path(
+    r"E:\Abrokwa\PycharmProjects\pythonProject1\pythonProject3\All_Evaluation_Records9.csv"
+)
+
+OUTPUT_DIR = Path("MODEL_ANALYSIS_FIRST_500")
+
+PLOT_DIR = OUTPUT_DIR / "PLOTS"
+STATS_DIR = OUTPUT_DIR / "STATISTICS"
+
+PLOT_DIR.mkdir(parents=True, exist_ok=True)
+STATS_DIR.mkdir(parents=True, exist_ok=True)
+
+# Number of observations to analyze independently per model
+MAX_SAMPLES = 500
+
+# Sample standard deviation
+STD_DDOF = 1
+
+# ============================================================
+# 2. PLOTTING CONFIGURATION
+# ============================================================
+
+DPI = 600
+
+FIGSIZE = (10, 6)
+
+FONT_NAME = "Times New Roman"
+FONT_SIZE = 20
+
+LINE_WIDTH = 2.2
+MARKER_SIZE = 5
+
+LEGEND_FONT_SIZE = 16
+LEGEND_COLUMNS = 6
+
+GRID_ALPHA = 0.25
+
+SAVE_EPS = True
+SAVE_PNG = True
+
+# Smoothing applies ONLY to plots, not statistical calculations.
+SMOOTHING_WINDOW = 25
+
+CENTERED_SMOOTHING = True
+
+plt.rcParams.update({
+
+    "font.family": FONT_NAME,
+
+    "font.size": FONT_SIZE,
+
+    "axes.labelsize": FONT_SIZE,
+
+    "xtick.labelsize": FONT_SIZE - 2,
+
+    "ytick.labelsize": FONT_SIZE - 2,
+
+    "legend.fontsize": LEGEND_FONT_SIZE,
+
+    "axes.linewidth": 1.5,
+
+    "savefig.dpi": DPI,
+
+    "ps.fonttype": 42,
+
+    "pdf.fonttype": 42,
+
+})
+
+# ============================================================
+# 3. MODEL CONFIGURATION
+# ============================================================
+
+MODEL_LABELS = {
+
+    "IDDPG": "IDDPG (Ours)",
+
+    "IDDPG (Ours)": "IDDPG (Ours)",
+
+    "DDPG": "DDPG",
+
+    "SAC": "SAC",
+
+    "PPO": "PPO",
+
+    "MADDPG": "MADDPG",
+
+    "Meta": "Meta",
+
+}
+
+MODEL_COLORS = {
+
+    "IDDPG (Ours)": "red",
+
+    "DDPG": "black",
+
+    "SAC": "blue",
+
+    "PPO": "purple",
+
+    "MADDPG": "green",
+
+    "Meta": "darkorange",
+
+}
+
+MODEL_MARKERS = {
+
+    "IDDPG (Ours)": "o",
+
+    "DDPG": "s",
+
+    "SAC": "^",
+
+    "PPO": "D",
+
+    "MADDPG": "v",
+
+    "Meta": "P",
+
+}
+
+MODEL_LINESTYLES = {
+
+    "IDDPG (Ours)": "-",
+
+    "DDPG": "--",
+
+    "SAC": "-.",
+
+    "PPO": ":",
+
+    "MADDPG": "--",
+
+    "Meta": "-.",
+
+}
+
+MODEL_ORDER = [
+
+    "IDDPG (Ours)",
+
+    "DDPG",
+
+    "SAC",
+
+    "PPO",
+
+    "MADDPG",
+
+    "Meta",
+
+]
+
+# ============================================================
+# 4. DATASET CONFIGURATION
+# ============================================================
+
+DATASETS = [
+
+    {
+
+        "path": FILE_N,
+
+        "name": "Training_Reward_Loss",
+
+        "plots": [
+
+            ("Training_Loss", "Training Loss"),
+
+            ("Average_Reward", "Average Reward"),
+
+        ],
+
+    },
+
+    {
+
+        "path": FILE_B,
+
+        "name": "Training_Actor_Critic_Loss",
+
+        "plots": [
+
+            ("Actor_Loss", "Actor Loss"),
+
+            ("Critic_Loss", "Critic Loss"),
+
+            ("Average_Reward", "Average Reward"),
+
+        ],
+
+    },
+
+    {
+
+        "path": EVAL_FILE,
+
+        "name": "Evaluation_Records",
+
+        "plots": [
+
+            ("utility", "Utility"),
+
+            ("reward", "Reward"),
+
+            ("loss", "Loss"),
+
+            ("data_rate", "Data Rate (Mbps)"),
+
+            ("snr", "SNR (dB)"),
+
+            ("latency", "Latency (ms)"),
+
+            ("energy", "Energy (mJ)"),
+
+            ("handover_success_rate", "Handover Success Rate (%)"),
+
+            ("bearer_drop_rate", "Bearer Drop Rate (%)"),
+
+            ("constraint_violation_rate", "Constraint Violation Rate (%)"),
+
+            ("constraint_satisfaction_rate", "Constraint Satisfaction Rate (%)"),
+
+        ],
+
+    },
+
+]
+
+# ============================================================
+# 5. IDENTIFIER COLUMNS TO EXCLUDE FROM STATISTICS
+# ============================================================
+
+# These columns identify observations or experimental conditions.
+# They should not be treated as performance metrics.
+
+EXCLUDED_COLUMNS = {
+
+    "model",
+
+    "epoch",
+
+    "evaluation_sample",
+
+    "sample",
+
+    "step",
+
+    "iteration",
+
+    "episode",
+
+    "number_of_users",
+
+    "num_users",
+
+    "user_count",
+
+    "users",
+
+    "run",
+
+    "run_id",
+
+    "seed",
+
+    "index",
+
+}
+
+# ============================================================
+# 6. HELPER FUNCTIONS
+# ============================================================
+
+def normalize_name(name):
+
+    """
+    Normalize column/model names for reliable matching.
+    """
+
+    return re.sub(
+
+        r"[^a-z0-9]",
+
+        "",
+
+        str(name).strip().lower()
+
+    )
+
+
+def numeric_values(series):
+
+    """
+    Convert a column into numeric values.
+
+    Handles commas, percentage signs, and scientific notation.
+    """
+
+    cleaned = (
+
+        series.astype(str)
+
+        .str.replace(",", "", regex=False)
+
+        .str.replace("%", "", regex=False)
+
+        .str.strip()
+
+    )
+
+    return pd.to_numeric(
+
+        cleaned,
+
+        errors="coerce"
+
+    )
+
+
+def canonical_model(model):
+
+    """
+    Standardize model names.
+
+    IDDPG and IDDPG (Ours) are treated as the same model.
+    """
+
+    model = str(model).strip()
+
+    key = normalize_name(model)
+
+    aliases = {
+
+        "iddpg": "IDDPG (Ours)",
+
+        "iddpgours": "IDDPG (Ours)",
+
+        "ddpg": "DDPG",
+
+        "sac": "SAC",
+
+        "ppo": "PPO",
+
+        "maddpg": "MADDPG",
+
+        "meta": "Meta",
+
+    }
+
+    return aliases.get(key, model)
+
+
+def find_column(df, requested_name):
+
+    """
+    Find a column regardless of capitalization,
+    underscores, or spaces.
+    """
+
+    target = normalize_name(requested_name)
+
+    for col in df.columns:
+
+        if normalize_name(col) == target:
+
+            return col
+
+    return None
+
+
+def get_order_column(df):
+
+    """
+    Identify the appropriate epoch/sample column.
+
+    Evaluation sample takes priority when available.
+    """
+
+    candidates = [
+
+        "evaluation_sample",
+
+        "Epoch",
+
+        "Sample",
+
+        "Step",
+
+        "Iteration",
+
+        "Episode",
+
+    ]
+
+    for candidate in candidates:
+
+        col = find_column(df, candidate)
+
+        if col is not None:
+
+            return col
+
+    return None
+
+
+def get_ordered_models(df):
+
+    """
+    Return models in the preferred legend/statistics order.
+    """
+
+    detected = df["Model"].dropna().unique().tolist()
+
+    ordered = [
+
+        model for model in MODEL_ORDER
+
+        if model in detected
+
+    ]
+
+    remaining = [
+
+        model for model in detected
+
+        if model not in ordered
+
+    ]
+
+    return ordered + remaining
+
+
+# ============================================================
+# 7. LOAD DATASET
+# ============================================================
+
+def load_dataset(file_path):
+
+    """
+    Load and standardize an experimental CSV file.
+    """
+
+    if not file_path.exists():
+
+        print("\nWARNING: File not found:", file_path)
+
+        return None, None
+
+    df = pd.read_csv(
+
+        file_path,
+
+        sep=None,
+
+        engine="python"
+
+    )
+
+    df.columns = [
+
+        str(col).strip()
+
+        for col in df.columns
+
+    ]
+
+    print("\nDataset loaded successfully.")
+
+    print("File:", file_path.name)
+
+    print("Original shape:", df.shape)
+
+    # Identify model column
+
+    model_col = find_column(df, "Model")
+
+    if model_col is None:
+
+        raise ValueError(
+
+            f"Model column missing in {file_path.name}"
+
+        )
+
+    if model_col != "Model":
+
+        df = df.rename(
+
+            columns={model_col: "Model"}
+
+        )
+
+    # Remove missing model identifiers
+
+    df = df.dropna(
+
+        subset=["Model"]
+
+    ).copy()
+
+    # Standardize model names
+
+    df["Model"] = df["Model"].apply(
+
+        canonical_model
+
+    )
+
+    # Preserve original row ordering
+
+    df["_source_row"] = np.arange(len(df))
+
+    # Identify epoch/sample column
+
+    order_col = get_order_column(df)
+
+    if order_col is not None:
+
+        df[order_col] = numeric_values(
+
+            df[order_col]
+
+        )
+
+        print("Observation ordering column:", order_col)
+
+    else:
+
+        print(
+
+            "No epoch/sample column found. "
+
+            "Original row order will be used."
+
+        )
+
+    print("Detected models:")
+
+    for model in get_ordered_models(df):
+
+        print("  ", model)
+
+    print("Available columns:", df.columns.tolist())
+
+    return df, order_col
+
+
+# ============================================================
+# 8. SELECT FIRST 500 OBSERVATIONS PER MODEL
+# ============================================================
+
+def select_first_500(df, order_col):
+
+    """
+    Select the first 500 observations independently
+    for every model.
+
+    Sorting priority:
+        1. Epoch/evaluation sample.
+        2. Original CSV row order.
+
+    This is NOT a global 500-row restriction.
+    """
+
+    selected_groups = []
+
+    ordered_models = get_ordered_models(df)
+
+    for model in ordered_models:
+
+        model_df = df[
+
+            df["Model"] == model
+
+        ].copy()
+
+        if order_col is not None:
+
+            model_df = model_df.sort_values(
+
+                by=[order_col, "_source_row"],
+
+                kind="stable",
+
+                na_position="last"
+
+            )
+
+        else:
+
+            model_df = model_df.sort_values(
+
+                "_source_row"
+
+            )
+
+        # Select first 500 observations for this model
+
+        model_df = model_df.head(
+
+            MAX_SAMPLES
+
+        ).copy()
+
+        selected_groups.append(model_df)
+
+        print(
+
+            f"{model:18s} | "
+
+            f"Available: {len(df[df['Model'] == model]):5d} | "
+
+            f"Selected: {len(model_df):5d}"
+
+        )
+
+    if not selected_groups:
+
+        return pd.DataFrame()
+
+    return pd.concat(
+
+        selected_groups,
+
+        ignore_index=True
+
+    )
+
+
+# ============================================================
+# 9. AUTOMATIC NUMERICAL METRIC DETECTION
+# ============================================================
+
+def detect_metric_columns(df):
+
+    """
+    Automatically identify all numerical performance metrics.
+
+    Excludes:
+        - Model identifiers
+        - Epoch/sample identifiers
+        - User-count and experimental indexing columns
+        - Internal processing columns
+    """
+
+    metric_columns = []
+
+    for col in df.columns:
+
+        normalized = normalize_name(col)
+
+        if normalized in {
+
+            normalize_name(x)
+
+            for x in EXCLUDED_COLUMNS
+
+        }:
+
+            continue
+
+        if col.startswith("_"):
+
+            continue
+
+        converted = numeric_values(
+
+            df[col]
+
+        )
+
+        # Only retain columns containing valid numerical data
+
+        if converted.notna().any():
+
+            df[col] = converted
+
+            metric_columns.append(col)
+
+    return metric_columns
+
+
+# ============================================================
+# 10. CALCULATE MEAN AND STANDARD DEVIATION
+# ============================================================
+
+def calculate_statistics(
+
+    df,
+
+    metric_columns,
+
+    dataset_name
+
+):
+
+    """
+    Calculate Mean, STD, and valid sample count
+    for every metric under each model.
+
+    Mean:
+        Arithmetic average.
+
+    STD:
+        Sample standard deviation (ddof=1).
+
+    Calculations use raw, unsmoothed observations.
+    """
+
+    results = []
+
+    ordered_models = get_ordered_models(df)
+
+    print("\n")
+
+    print("=" * 100)
+
+    print("STATISTICAL ANALYSIS:", dataset_name)
+
+    print(f"FIRST {MAX_SAMPLES} OBSERVATIONS PER MODEL")
+
+    print("=" * 100)
+
+    for model in ordered_models:
+
+        model_df = df[
+
+            df["Model"] == model
+
+        ]
+
+        print("\n")
+
+        print("-" * 100)
+
+        print("MODEL:", model)
+
+        print("Number of selected observations:", len(model_df))
+
+        print("-" * 100)
+
+        model_results = []
+
+        for metric in metric_columns:
+
+            values = numeric_values(
+
+                model_df[metric]
+
+            ).dropna()
+
+            n = len(values)
+
+            if n == 0:
+
+                mean_value = np.nan
+
+                std_value = np.nan
+
+            else:
+
+                mean_value = values.mean()
+
+                if n >= 2:
+
+                    std_value = values.std(
+
+                        ddof=STD_DDOF
+
+                    )
+
+                else:
+
+                    std_value = np.nan
+
+            row = {
+
+                "Dataset": dataset_name,
+
+                "Model": model,
+
+                "Metric": metric,
+
+                "N": n,
+
+                "Mean": mean_value,
+
+                "STD": std_value,
+
+            }
+
+            results.append(row)
+
+            model_results.append(row)
+
+        # ----------------------------------------------------
+        # PRINT MODEL-SPECIFIC RESULTS
+        # ----------------------------------------------------
+
+        result_df = pd.DataFrame(
+
+            model_results
+
+        )
+
+        if not result_df.empty:
+
+            display_df = result_df[
+
+                ["Metric", "N", "Mean", "STD"]
+
+            ].copy()
+
+            display_df["Mean"] = display_df["Mean"].map(
+
+                lambda x: f"{x:.8f}" if pd.notna(x) else "NaN"
+
+            )
+
+            display_df["STD"] = display_df["STD"].map(
+
+                lambda x: f"{x:.8f}" if pd.notna(x) else "NaN"
+
+            )
+
+            print(
+
+                display_df.to_string(
+
+                    index=False
+
+                )
+
+            )
+
+    return pd.DataFrame(results)
+
+
+# ============================================================
+# 11. MOVING AVERAGE SMOOTHING FOR PLOTS ONLY
+# ============================================================
+
+def smooth_data(values):
+
+    values = pd.Series(
+
+        values,
+
+        dtype=float
+
+    )
+
+    if SMOOTHING_WINDOW <= 1:
+
+        return values.to_numpy()
+
+    return values.rolling(
+
+        window=SMOOTHING_WINDOW,
+
+        min_periods=1,
+
+        center=CENTERED_SMOOTHING
+
+    ).mean().to_numpy()
+
+
+# ============================================================
+# 12. PLOT INDIVIDUAL METRICS
+# ============================================================
+
+def plot_metric(
+
+    df,
+
+    metric_column,
+
+    metric_label,
+
+    dataset_name,
+
+    order_col
+
+):
+
+    """
+    Plot the selected metric for all models.
+
+    Uses the same first-500-observation subset used
+    in the statistical analysis.
+    """
+
+    if metric_column not in df.columns:
+
+        print(
+
+            f"WARNING: {metric_column} unavailable. "
+
+            "Skipping plot."
+
+        )
+
+        return
+
+    fig, ax = plt.subplots(
+
+        figsize=FIGSIZE
+
+    )
+
+    handles = []
+
+    labels = []
+
+    ordered_models = get_ordered_models(df)
+
+    for model in ordered_models:
+
+        model_df = df[
+
+            df["Model"] == model
+
+        ].copy()
+
+        model_df[metric_column] = numeric_values(
+
+            model_df[metric_column]
+
+        )
+
+        model_df = model_df.dropna(
+
+            subset=[metric_column]
+
+        )
+
+        if model_df.empty:
+
+            continue
+
+        # ----------------------------------------------------
+        # X-AXIS
+        # ----------------------------------------------------
+
+        if order_col is not None:
+
+            model_df = model_df.dropna(
+
+                subset=[order_col]
+
+            )
+
+            model_df = model_df.sort_values(
+
+                order_col
+
+            )
+
+            x = model_df[order_col].to_numpy()
+
+            xlabel = str(order_col).replace(
+
+                "_", " "
+
+            ).title()
+
+        else:
+
+            x = np.arange(
+
+                1,
+
+                len(model_df) + 1
+
+            )
+
+            xlabel = "Sample"
+
+        y = model_df[metric_column].to_numpy()
+
+        if len(x) == 0:
+
+            continue
+
+        # ----------------------------------------------------
+        # SMOOTHING
+        # ----------------------------------------------------
+
+        y_smoothed = smooth_data(y)
+
+        # ----------------------------------------------------
+        # MODEL APPEARANCE
+        # ----------------------------------------------------
+
+        color = MODEL_COLORS.get(
+
+            model,
+
+            "gray"
+
+        )
+
+        marker = MODEL_MARKERS.get(
+
+            model,
+
+            "o"
+
+        )
+
+        linestyle = MODEL_LINESTYLES.get(
+
+            model,
+
+            "-"
+
+        )
+
+        label = MODEL_LABELS.get(
+
+            model,
+
+            model
+
+        )
+
+        line, = ax.plot(
+
+            x,
+
+            y_smoothed,
+
+            color=color,
+
+            linestyle=linestyle,
+
+            linewidth=LINE_WIDTH,
+
+            marker=marker,
+
+            markersize=MARKER_SIZE,
+
+            markevery=max(
+
+                1,
+
+                len(x) // 15
+
+            ),
+
+            label=label
+
+        )
+
+        handles.append(line)
+
+        labels.append(label)
+
+    # --------------------------------------------------------
+    # VALIDATE PLOT
+    # --------------------------------------------------------
+
+    if not handles:
+
+        plt.close(fig)
+
+        print(
+
+            f"No valid plotting data for {metric_column}."
+
+        )
+
+        return
+
+    # --------------------------------------------------------
+    # AXIS FORMATTING
+    # --------------------------------------------------------
+
+    ax.set_xlabel(
+
+        xlabel,
+
+        labelpad=10
+
+    )
+
+    ax.set_ylabel(
+
+        metric_label,
+
+        labelpad=10
+
+    )
+
+    ax.grid(
+
+        True,
+
+        linestyle="--",
+
+        linewidth=0.7,
+
+        alpha=GRID_ALPHA
+
+    )
+
+    ax.tick_params(
+
+        axis="both",
+
+        direction="in",
+
+        length=6,
+
+        width=1.2,
+
+        top=True,
+
+        right=True
+
+    )
+
+    # Boxed axes
+
+    for spine in ax.spines.values():
+
+        spine.set_visible(True)
+
+        spine.set_linewidth(1.5)
+
+        spine.set_color("black")
+
+    # --------------------------------------------------------
+    # TOP-CENTER LEGEND
+    # --------------------------------------------------------
+
+    fig.legend(
+
+        handles,
+
+        labels,
+
+        loc="upper center",
+
+        bbox_to_anchor=(0.5, 0.94),
+
+        ncol=min(
+
+            len(handles),
+
+            LEGEND_COLUMNS
+
+        ),
+
+        frameon=True,
+
+        fancybox=False,
+
+        edgecolor="black",
+
+        framealpha=1.0,
+
+        fontsize=LEGEND_FONT_SIZE,
+
+        handlelength=2.0,
+
+        columnspacing=1.2
+
+    )
+
+    fig.tight_layout(
+
+        rect=[0.02, 0.02, 0.98, 0.87]
+
+    )
+
+    # --------------------------------------------------------
+    # SAVE FIGURES
+    # --------------------------------------------------------
+
+    safe_metric = re.sub(
+
+        r"[^a-zA-Z0-9_]+",
+
+        "_",
+
+        metric_column
+
+    )
+
+    filename = (
+
+        f"{dataset_name}_{safe_metric}"
+
+    )
+
+    if SAVE_PNG:
+
+        png_path = PLOT_DIR / f"{filename}.png"
+
+        fig.savefig(
+
+            png_path,
+
+            dpi=DPI,
+
+            bbox_inches="tight"
+
+        )
+
+        print("Saved:", png_path)
+
+    if SAVE_EPS:
+
+        eps_path = PLOT_DIR / f"{filename}.eps"
+
+        fig.savefig(
+
+            eps_path,
+
+            format="eps",
+
+            dpi=DPI,
+
+            bbox_inches="tight"
+
+        )
+
+        print("Saved:", eps_path)
+
+    plt.show()
+
+    plt.close(fig)
+
+
+# ============================================================
+# 13. PROCESS EACH DATASET
+# ============================================================
+
+def process_dataset(dataset_config):
+
+    file_path = dataset_config["path"]
+
+    dataset_name = dataset_config["name"]
+
+    print("\n")
+
+    print("#" * 100)
+
+    print("PROCESSING:", dataset_name)
+
+    print("#" * 100)
+
+    # --------------------------------------------------------
+    # LOAD DATA
+    # --------------------------------------------------------
+
+    df, order_col = load_dataset(
+
+        file_path
+
+    )
+
+    if df is None:
+
+        return None
+
+    # --------------------------------------------------------
+    # SELECT FIRST 500 OBSERVATIONS PER MODEL
+    # --------------------------------------------------------
+
+    print("\nSelecting first 500 observations per model...")
+
+    selected_df = select_first_500(
+
+        df,
+
+        order_col
+
+    )
+
+    if selected_df.empty:
+
+        print("No observations available.")
+
+        return None
+
+    print("\nSelected dataset shape:", selected_df.shape)
+
+    # --------------------------------------------------------
+    # AUTOMATIC METRIC DETECTION
+    # --------------------------------------------------------
+
+    metric_columns = detect_metric_columns(
+
+        selected_df
+
+    )
+
+    if not metric_columns:
+
+        print("No numerical metrics detected.")
+
+        return None
+
+    print("\nDetected numerical metrics:")
+
+    for metric in metric_columns:
+
+        print("  -", metric)
+
+    # --------------------------------------------------------
+    # CALCULATE STATISTICS
+    # --------------------------------------------------------
+
+    summary_df = calculate_statistics(
+
+        df=selected_df,
+
+        metric_columns=metric_columns,
+
+        dataset_name=dataset_name
+
+    )
+
+    # --------------------------------------------------------
+    # SAVE INDIVIDUAL STATISTICAL SUMMARY
+    # --------------------------------------------------------
+
+    summary_path = (
+
+        STATS_DIR /
+
+        f"{dataset_name}_First_{MAX_SAMPLES}_Mean_STD.csv"
+
+    )
+
+    summary_df.to_csv(
+
+        summary_path,
+
+        index=False,
+
+        float_format="%.10f"
+
+    )
+
+    print("\nStatistical summary saved:", summary_path)
+
+    # --------------------------------------------------------
+    # GENERATE PLOTS
+    # --------------------------------------------------------
+
+    print("\nGenerating metric plots...")
+
+    for requested_metric, metric_label in dataset_config["plots"]:
+
+        actual_column = find_column(
+
+            selected_df,
+
+            requested_metric
+
+        )
+
+        if actual_column is None:
+
+            print(
+
+                f"Skipping unavailable metric: {requested_metric}"
+
+            )
+
+            continue
+
+        plot_metric(
+
+            df=selected_df,
+
+            metric_column=actual_column,
+
+            metric_label=metric_label,
+
+            dataset_name=dataset_name,
+
+            order_col=order_col
+
+        )
+
+    return summary_df
+
+
+# ============================================================
+# 14. MAIN EXECUTION
+# ============================================================
+
+print("\n")
+
+print("=" * 100)
+
+print("DRL MODEL PERFORMANCE: FIRST 500 OBSERVATIONS")
+
+print("=" * 100)
+
+print("Maximum observations per model:", MAX_SAMPLES)
+
+print("Standard deviation: Sample STD (ddof=1)")
+
+print("Statistical smoothing: DISABLED")
+
+print("Plot smoothing window:", SMOOTHING_WINDOW)
+
+print("")
+
+all_summaries = []
+
+# ------------------------------------------------------------
+# PROCESS ALL THREE DATASETS
+# ------------------------------------------------------------
+
+for dataset_config in DATASETS:
+
+    summary = process_dataset(
+
+        dataset_config
+
+    )
+
+    if summary is not None and not summary.empty:
+
+        all_summaries.append(summary)
+
+
+# ============================================================
+# 15. COMBINE ALL STATISTICAL RESULTS
+# ============================================================
+
+print("\n")
+
+print("=" * 100)
+
+print("COMBINING STATISTICAL RESULTS")
+
+print("=" * 100)
+
+if all_summaries:
+
+    combined_summary = pd.concat(
+
+        all_summaries,
+
+        ignore_index=True
+
+    )
+
+    combined_path = (
+
+        STATS_DIR /
+
+        f"ALL_MODELS_First_{MAX_SAMPLES}_Mean_STD.csv"
+
+    )
+
+    combined_summary.to_csv(
+
+        combined_path,
+
+        index=False,
+
+        float_format="%.10f"
+
+    )
+
+    print("\nCombined summary saved:", combined_path)
+
+    # --------------------------------------------------------
+    # FINAL MODEL-BY-MODEL REPORT
+    # --------------------------------------------------------
+
+    for dataset_name in combined_summary["Dataset"].unique():
+
+        dataset_df = combined_summary[
+
+            combined_summary["Dataset"] == dataset_name
+
+        ]
+
+        print("\n")
+
+        print("=" * 100)
+
+        print("FINAL REPORT:", dataset_name)
+
+        print("=" * 100)
+
+        for model in MODEL_ORDER:
+
+            model_df = dataset_df[
+
+                dataset_df["Model"] == model
+
+            ]
+
+            if model_df.empty:
+
+                continue
+
+            print("\nMODEL:", model)
+
+            print(
+
+                model_df[
+
+                    ["Metric", "N", "Mean", "STD"]
+
+                ].to_string(
+
+                    index=False,
+
+                    float_format=lambda x: f"{x:.8f}"
+
+                )
+
+            )
+
+    # --------------------------------------------------------
+    # EXPORT A WIDE-FORMAT SUMMARY
+    # --------------------------------------------------------
+
+    wide_summary = combined_summary.pivot_table(
+
+        index=["Dataset", "Model"],
+
+        columns="Metric",
+
+        values=["Mean", "STD"],
+
+        aggfunc="first"
+
+    )
+
+    wide_path = (
+
+        STATS_DIR /
+
+        f"ALL_MODELS_First_{MAX_SAMPLES}_Wide_Summary.csv"
+
+    )
+
+    wide_summary.to_csv(
+
+        wide_path,
+
+        float_format="%.10f"
+
+    )
+
+    print("\nWide-format summary saved:", wide_path)
+
+else:
+
+    print("\nNo statistical results were generated.")
+
+
+# ============================================================
+# 16. COMPLETION
+# ============================================================
+
+print("\n")
+
+print("=" * 100)
+
+print("ALL ANALYSES COMPLETED SUCCESSFULLY")
+
+print("=" * 100)
+
+print("Observations per model:", MAX_SAMPLES)
+
+print("Standard deviation: Sample STD")
+
+print("Plot smoothing window:", SMOOTHING_WINDOW)
+
+print("Output directory:", OUTPUT_DIR.resolve())
+
+print("Plot directory:", PLOT_DIR.resolve())
+
+print("Statistics directory:", STATS_DIR.resolve())
+
+print("=" * 100)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+FILE_N = Path(r"E:\Abrokwa\PycharmProjects\pythonProject1\pythonProject3\Training_Reward_Loss9.csv")
+FILE_B = Path(r"E:\Abrokwa\PycharmProjects\pythonProject1\pythonProject3\Training_Actor_Critic_Loss9.csv")
+
+OUTPUT_DIR = Path("MODEL_LOSS_PLOTS")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+DPI = 600
+FONT_SIZE = 20
+LINE_WIDTH = 2.2
+MARKER_SIZE = 5
+
+SMOOTHING_WINDOW = 300  # Set to 5, 10, etc. if smoothing is required
+
+MODEL_LABELS = {
+    "IDDPG (Ours)": "IDDPG (Ours)",
+    "IDDPG": "IDDPG (Ours)",
+    "DDPG": "DDPG",
+    "SAC": "SAC",
+    "PPO": "PPO",
+    "MADDPG": "MADDPG",
+    "Meta": "Meta"
+}
+
+COLORS = {
+    "IDDPG (Ours)": "red",
+    "DDPG": "black",
+    "SAC": "blue",
+    "PPO": "purple",
+    "MADDPG": "green",
+    "Meta": "darkorange"
+}
+
+MARKERS = {
+    "IDDPG (Ours)": "o",
+    "DDPG": "s",
+    "SAC": "^",
+    "PPO": "D",
+    "MADDPG": "v",
+    "Meta": "P"
+}
+
+LINESTYLES = {
+    "IDDPG (Ours)": "-",
+    "DDPG": "--",
+    "SAC": "-.",
+    "PPO": ":",
+    "MADDPG": "--",
+    "Meta": "-."
+}
+
+plt.rcParams.update({
+    "font.family": "Times New Roman",
+    "font.size": FONT_SIZE,
+    "axes.labelsize": FONT_SIZE,
+    "xtick.labelsize": FONT_SIZE - 2,
+    "ytick.labelsize": FONT_SIZE - 2,
+    "legend.fontsize": 14,
+    "axes.linewidth": 1.5,
+    "savefig.dpi": DPI,
+    "ps.fonttype": 42,
+    "pdf.fonttype": 42
+})
+
+
+# ============================================================
+# DATA LOADING
+# ============================================================
+
+def load_data(file_path):
+
+    if not file_path.exists():
+        print(f"WARNING: File not found: {file_path}")
+        return None
+
+    df = pd.read_csv(file_path, sep=None, engine="python")
+
+    # Standardize column names
+    df.columns = df.columns.str.strip()
+
+    required_columns = ["Epoch", "Model"]
+
+    for col in required_columns:
+        if col not in df.columns:
+            raise ValueError(
+                f"{col} column is missing in {file_path.name}"
+            )
+
+    df["Epoch"] = pd.to_numeric(df["Epoch"], errors="coerce")
+    df = df.dropna(subset=["Epoch", "Model"])
+
+    return df
+
+
+# ============================================================
+# SMOOTHING
+# ============================================================
+
+def smooth_data(values):
+
+    values = pd.Series(values, dtype=float)
+
+    if SMOOTHING_WINDOW <= 1:
+        return values.to_numpy()
+
+    return values.rolling(
+        window=SMOOTHING_WINDOW,
+        min_periods=1,
+        center=True
+    ).mean().to_numpy()
+
+
+# ============================================================
+# MODEL ORDERING
+# ============================================================
+
+def order_models(detected_models):
+
+    ours = [
+        model for model in detected_models
+        if model.strip().upper() in ["IDDPG", "IDDPG (OURS)"]
+    ]
+
+    ordered = []
+
+    if ours:
+        ordered.append(ours[0])
+
+    ordered.extend([
+        model for model in detected_models
+        if model not in ordered
+    ])
+
+    return ordered
+
+
+# ============================================================
+# INDIVIDUAL METRIC PLOT
+# ============================================================
+
+def plot_metric(df, metric_column, metric_label, file_label):
+
+    if metric_column not in df.columns:
+        print(
+            f"WARNING: {metric_column} not found in "
+            f"{file_label}. Skipping {metric_label}."
+        )
+        return
+
+    df[metric_column] = pd.to_numeric(
+        df[metric_column], errors="coerce"
+    )
+
+    valid_df = df.dropna(subset=[metric_column, "Epoch"])
+
+    if valid_df.empty:
+        print(f"No valid data for {metric_label}.")
+        return
+
+    detected_models = valid_df["Model"].unique()
+    ordered_models = order_models(detected_models)
+
+    fig, ax = plt.subplots(figsize=(10, 6.5))
+
+    handles = []
+    labels = []
+
+    for model in ordered_models:
+
+        model_df = valid_df[
+            valid_df["Model"] == model
+        ].sort_values("Epoch")
+
+        if model_df.empty:
+            continue
+
+        x = model_df["Epoch"].to_numpy()
+        y = smooth_data(model_df[metric_column])
+
+        label = MODEL_LABELS.get(
+            model.strip(),
+            model.strip()
+        )
+
+        color = COLORS.get(label, "gray")
+        marker = MARKERS.get(label, "o")
+        linestyle = LINESTYLES.get(label, "-")
+
+        line, = ax.plot(
+            x,
+            y,
+            color=color,
+            linestyle=linestyle,
+            linewidth=LINE_WIDTH,
+            marker=marker,
+            markersize=MARKER_SIZE,
+            markevery=max(1, len(x) // 15),
+            label=label
+        )
+
+        handles.append(line)
+        labels.append(label)
+
+    # --------------------------------------------------------
+    # AXIS FORMATTING
+    # --------------------------------------------------------
+
+    ax.set_xlabel("Epoch", fontsize=FONT_SIZE)
+    ax.set_ylabel(metric_label, fontsize=FONT_SIZE)
+
+    ax.grid(
+        True,
+        linestyle="--",
+        linewidth=0.7,
+        alpha=0.35
+    )
+
+    ax.tick_params(
+        axis="both",
+        direction="in",
+        length=6,
+        width=1.3
+    )
+
+    # Boxed axes
+    for spine in ax.spines.values():
+        spine.set_linewidth(1.5)
+        spine.set_color("black")
+    ax.set_xlim(1, 500)
+
+    # Explicit x-axis tick positions
+    ax.set_xticks([
+        100, 200, 300, 400, 500])  # , 600, 700, 800,#])
+    # 900, 1000
+    # ])
+
+    # X-axis range based on available epochs
+    #ax.set_xlim(
+        #1,
+        #max(1, int(valid_df["Epoch"].max()))
+    #)
+
+    # --------------------------------------------------------
+    # TOP-CENTER LEGEND
+    # --------------------------------------------------------
+
+    if handles:
+
+        fig.legend(
+            handles,
+            labels,
+            loc="upper center",
+            bbox_to_anchor=(0.5, 0.928),
+            bbox_transform=fig.transFigure,
+            ncol=min(len(handles), 6),
+            frameon=True,
+            fancybox=False,
+            edgecolor="black",
+            framealpha=1.0,
+            fontsize=18,
+            handlelength=2.0,
+            columnspacing=1.3
+        )
+
+    fig.tight_layout(rect=[0.02, 0.02, 0.98, 0.88])
+
+    # --------------------------------------------------------
+    # SAVE FIGURES
+    # --------------------------------------------------------
+
+    filename = f"{file_label}_{metric_column.lower()}"
+
+    png_path = OUTPUT_DIR / f"{filename}.png"
+    eps_path = OUTPUT_DIR / f"{filename}.eps"
+
+    fig.savefig(
+        png_path,
+        dpi=DPI,
+        bbox_inches="tight"
+    )
+
+    fig.savefig(
+        eps_path,
+        format="eps",
+        bbox_inches="tight"
+    )
+
+    plt.show()
+
+    print(f"Saved: {png_path}")
+    print(f"Saved: {eps_path}")
+
+
+
+# ============================================================
+# PROCESS FILE N: TRAINING LOSS AND AVERAGE REWARD
+# ============================================================
+
+print("\n========================================")
+print("PROCESSING FILE N")
+print("========================================")
+
+df_n = load_data(FILE_N)
+
+if df_n is not None:
+
+    # Training Loss
+    plot_metric(
+        df=df_n,
+        metric_column="Training_Loss",
+        metric_label="Training Loss",
+        file_label="File_N"
+    )
+
+    # Average Reward
+    plot_metric(
+        df=df_n,
+        metric_column="Average_Reward",
+        metric_label="Average Reward",
+        file_label="File_N"
+    )
+
+
+# ============================================================
+# PROCESS FILE B: ACTOR LOSS, CRITIC LOSS AND AVERAGE REWARD
+# ============================================================
+
+print("\n========================================")
+print("PROCESSING FILE B")
+print("========================================")
+
+df_b = load_data(FILE_B)
+
+if df_b is not None:
+
+    # Actor Loss
+    plot_metric(
+        df=df_b,
+        metric_column="Actor_Loss",
+        metric_label="Actor Loss",
+        file_label="File_B"
+    )
+
+    # Critic Loss
+    plot_metric(
+        df=df_b,
+        metric_column="Critic_Loss",
+        metric_label="Critic Loss",
+        file_label="File_B"
+    )
+
+    # Average Reward
+    plot_metric(
+        df=df_b,
+        metric_column="Average_Reward",
+        metric_label="Average Reward",
+        file_label="File_B"
+    )
+
+
+print("\n========================================")
+print("ALL LOSS AND REWARD PLOTS GENERATED")
+print("========================================")
+
+# ============================================================
+# PROCESS FILE B: ACTOR LOSS AND CRITIC LOSS
+# ============================================================
+
+print("\n========================================")
+print("PROCESSING FILE B: ACTOR AND CRITIC LOSS")
+print("========================================")
+
+df_b = load_data(FILE_B)
+
+if df_b is not None:
+
+    plot_metric(
+        df=df_b,
+        metric_column="Actor_Loss",
+        metric_label="Actor Loss",
+        file_label="File_B"
+    )
+
+    plot_metric(
+        df=df_b,
+        metric_column="Critic_Loss",
+        metric_label="Critic Loss",
+        file_label="File_B"
+    )
+
+
+print("\n========================================")
+print("ALL LOSS PLOTS GENERATED")
+print("========================================")
+
+
+
+
+
+
+
+
+
+
+
+import os
+from pathlib import Path
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+from matplotlib.ticker import MultipleLocator
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+CSV_FILE = Path(
+    r"E:\Abrokwa\PycharmProjects\pythonProject1\pythonProject3\All_Evaluation_Records9.csv"
+)
+
+OUTPUT_DIR = Path("MODEL_METRICS_PLOTS")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# ============================================================
+# 2. SMOOTHING CONFIGURATION
+# ============================================================
+
+# Moving average smoothing window
+# Set to 1 to disable smoothing.
+SMOOTHING_WINDOW = 1000
+
+# Options:
+# 10 = light smoothing
+# 25 = moderate smoothing
+# 50 = stronger smoothing
+# 100 = heavy smoothing
+
+# Centered moving average avoids shifting the curve.
+CENTERED_SMOOTHING = True
+
+# ============================================================
+# 3. X-AXIS CONFIGURATION
+# ============================================================
+
+X_MIN = 1
+X_MAX = 1000
+X_INTERVAL = 100
+
+# ============================================================
+# 4. MODEL LEGEND CONFIGURATION
+# ============================================================
+
+MODEL_LABELS = {
+    "IDDPG (Ours)": "IDDPG (Ours)",
+    "IDDPG": "IDDPG (Ours)",
+    "DDPG": "DDPG",
+    "SAC": "SAC",
+    "PPO": "PPO",
+    "MADDPG": "MADDPG",
+    "Meta": "Meta",
+}
+
+MODEL_COLORS = {
+    "IDDPG (Ours)": "red",
+    "IDDPG": "red",
+    "DDPG": "black",
+    "SAC": "blue",
+    "PPO": "purple",
+    "MADDPG": "green",
+    "Meta": "darkorange",
+}
+
+MODEL_MARKERS = {
+    "IDDPG (Ours)": "o",
+    "IDDPG": "o",
+    "DDPG": "s",
+    "SAC": "^",
+    "PPO": "D",
+    "MADDPG": "v",
+    "Meta": "P",
+}
+
+MODEL_LINESTYLES = {
+    "IDDPG (Ours)": "-",
+    "IDDPG": "-",
+    "DDPG": "--",
+    "SAC": "-.",
+    "PPO": ":",
+    "MADDPG": "--",
+    "Meta": "-.",
+}
+
+# ============================================================
+# 5. METRIC CONFIGURATION
+# ============================================================
+
+METRICS = {
+    "utility": {
+        "ylabel": "Utility",
+        "filename": "Utility",
+    },
+    "reward": {
+        "ylabel": "Data Rate (Mbps)",
+        "filename": "Reward",
+    },
+    "loss": {
+        "ylabel": "Loss",
+        "filename": "Loss",
+    },
+    "data_rate": {
+        "ylabel": "Data Rate (Mbps)",
+        "filename": "Data_Rate",
+    },
+    "snr": {
+        "ylabel": "SNR (dB)",
+        "filename": "SNR",
+    },
+    "latency": {
+        "ylabel": "Latency (ms)",
+        "filename": "Latency",
+    },
+    "energy": {
+        "ylabel": "Energy (mJ)",
+        "filename": "Energy",
+    },
+}
+
+# ============================================================
+# 6. FIGURE CONFIGURATION
+# ============================================================
+
+FIGSIZE = (10, 6)
+DPI = 600
+
+FONT_NAME = "Times New Roman"
+FONT_SIZE = 22
+
+LINE_WIDTH = 2.2
+MARKER_SIZE = 5
+
+LEGEND_FONT_SIZE = 15
+LEGEND_COLUMNS = 6
+
+GRID_ALPHA = 0.25
+
+SAVE_EPS = True
+SAVE_PNG = True
+
+# ============================================================
+# 7. LOAD DATASET
+# ============================================================
+
+if not CSV_FILE.exists():
+    raise FileNotFoundError(
+        f"CSV file not found: {CSV_FILE}"
+    )
+
+df = pd.read_csv(
+    CSV_FILE,
+    sep=None,
+    engine="python"
+)
+
+df.columns = df.columns.str.strip().str.lower()
+
+print("\nDataset loaded successfully.")
+print("Dataset shape:", df.shape)
+print("Available columns:", df.columns.tolist())
+
+if "model" not in df.columns:
+    raise ValueError("Missing required 'model' column.")
+
+# ============================================================
+# 8. DETECT MODELS
+# ============================================================
+
+df["model"] = df["model"].astype(str).str.strip()
+
+detected_models = df["model"].dropna().unique().tolist()
+
+print("\nDetected models:")
+
+for model in detected_models:
+    print(" -", model)
+
+# IDDPG must always appear first.
+iddpg_names = [
+    model for model in detected_models
+    if model.strip().upper() in [
+        "IDDPG",
+        "IDDPG (OURS)"
+    ]
+]
+
+iddpg_model = iddpg_names[0] if iddpg_names else None
+
+ordered_models = []
+
+if iddpg_model is not None:
+    ordered_models.append(iddpg_model)
+
+ordered_models.extend([
+    model for model in detected_models
+    if model not in ordered_models
+])
+
+print("\nLegend order:")
+
+for model in ordered_models:
+    print(" -", MODEL_LABELS.get(model, model))
+
+# ============================================================
+# 9. DETECT EVALUATION SAMPLE
+# ============================================================
+
+if "evaluation_sample" in df.columns:
+
+    df["evaluation_sample"] = pd.to_numeric(
+        df["evaluation_sample"],
+        errors="coerce"
+    )
+
+    x_column = "evaluation_sample"
+
+else:
+    x_column = None
+
+# ============================================================
+# 10. SMOOTHING FUNCTION
+# ============================================================
+
+def smooth_data(values, window=25):
+
+    values = pd.Series(
+        values,
+        dtype=float
+    )
+
+    if window <= 1:
+        return values.to_numpy()
+
+    smoothed = values.rolling(
+        window=window,
+        min_periods=1,
+        center=CENTERED_SMOOTHING
+    ).mean()
+
+    return smoothed.to_numpy()
+
+
+# ============================================================
+# 11. GLOBAL PLOT STYLE
+# ============================================================
+
+plt.rcParams.update({
+
+    "font.family": FONT_NAME,
+
+    "font.size": FONT_SIZE,
+
+    "axes.labelsize": FONT_SIZE,
+
+    "xtick.labelsize": FONT_SIZE - 2,
+
+    "ytick.labelsize": FONT_SIZE - 2,
+
+    "legend.fontsize": LEGEND_FONT_SIZE+2,
+
+    "axes.linewidth": 1.5,
+
+    "savefig.dpi": DPI,
+
+    "ps.fonttype": 42,
+
+    "pdf.fonttype": 42,
+
+})
+
+# ============================================================
+# 12. GENERATE METRIC PLOTS
+# ============================================================
+
+for metric, settings in METRICS.items():
+
+    if metric not in df.columns:
+
+        print(
+            f"\nWARNING: {metric} column not found. "
+            "Skipping plot."
+        )
+
+        continue
+
+    print(f"\nGenerating {metric} plot...")
+
+    df[metric] = pd.to_numeric(
+        df[metric],
+        errors="coerce"
+    )
+
+    fig, ax = plt.subplots(
+        figsize=FIGSIZE
+    )
+
+    plotted_models = 0
+
+    # --------------------------------------------------------
+    # Plot each detected model
+    # --------------------------------------------------------
+
+    for model in ordered_models:
+
+        model_df = df[
+            df["model"] == model
+        ].copy()
+
+        model_df = model_df.dropna(
+            subset=[metric]
+        )
+
+        if model_df.empty:
+            continue
+
+        # Evaluation sample ordering
+        if x_column is not None:
+
+            model_df = model_df.dropna(
+                subset=[x_column]
+            )
+
+            model_df = model_df.sort_values(
+                x_column
+            )
+
+            x_values = model_df[
+                x_column
+            ].to_numpy()
+
+        else:
+
+            x_values = np.arange(
+                1,
+                len(model_df) + 1
+            )
+
+        y_values = model_df[
+            metric
+        ].to_numpy()
+
+        # ----------------------------------------------------
+        # Restrict samples to 1-1000
+        # ----------------------------------------------------
+
+        valid = (
+            (x_values >= X_MIN) &
+            (x_values <= X_MAX)
+        )
+
+        x_values = x_values[valid]
+        y_values = y_values[valid]
+
+        if len(x_values) == 0:
+            continue
+
+        # ----------------------------------------------------
+        # Apply moving average smoothing
+        # ----------------------------------------------------
+
+        y_smoothed = smooth_data(
+            y_values,
+            window=SMOOTHING_WINDOW
+        )
+
+        # ----------------------------------------------------
+        # Model appearance
+        # ----------------------------------------------------
+
+        color = MODEL_COLORS.get(
+            model, None
+        )
+
+        marker = MODEL_MARKERS.get(
+            model, "o"
+        )
+
+        linestyle = MODEL_LINESTYLES.get(
+            model, "-"
+        )
+
+        legend_label = MODEL_LABELS.get(
+            model, model
+        )
+
+        # ----------------------------------------------------
+        # Plot smoothed curve
+        # ----------------------------------------------------
+
+        ax.plot(
+
+            x_values,
+
+            y_smoothed,
+
+            label=legend_label,
+
+            color=color,
+
+            marker=marker,
+
+            linestyle=linestyle,
+
+            linewidth=LINE_WIDTH,
+
+            markersize=MARKER_SIZE,
+
+            markevery=max(
+                1,
+                len(x_values) // 15
+            ),
+
+        )
+
+        plotted_models += 1
+
+    # --------------------------------------------------------
+    # Validate plot
+    # --------------------------------------------------------
+
+    if plotted_models == 0:
+
+        plt.close(fig)
+
+        print(
+            f"No valid data available for {metric}."
+        )
+
+        continue
+
+    # ========================================================
+    # 13. AXIS FORMATTING
+    # ========================================================
+
+    ax.set_xlabel(
+        "Number of Users",
+        labelpad=10
+    )
+
+    ax.set_ylabel(
+        settings["ylabel"],
+        labelpad=10
+    )
+
+    ax.set_title("")
+
+    # Fixed x-axis range
+    #ax.set_xlim(
+        #X_MIN,
+       # X_MAX
+    #)
+    #ax.set(100, 200, 300,400, 500, 600,700,800,900,1000)
+    # X-axis interval = 100
+    #ax.xaxis.set_major_locator(
+        #MultipleLocator(X_INTERVAL)
+    #)
+    # Fixed x-axis range
+    ax.set_xlim(1, 500)
+
+    # Explicit x-axis tick positions
+    ax.set_xticks([
+        100, 200, 300, 400, 500])#, 600, 700, 800,#])
+         #900, 1000
+    #])
+
+    # X-axis label
+    ax.set_xlabel("Number of Users", labelpad=10)
+
+    # Grid
+    ax.grid(
+        True,
+        linestyle="--",
+        linewidth=0.7,
+        alpha=GRID_ALPHA
+    )
+
+    # Tick formatting
+    ax.tick_params(
+        axis="both",
+        direction="in",
+        length=6,
+        width=1.2,
+        top=True,
+        right=True
+    )
+
+    # Boxed axes
+    for spine in ax.spines.values():
+
+        spine.set_visible(True)
+
+        spine.set_linewidth(1.5)
+
+    # ========================================================
+    # 14. LEGEND AT TOP OF FIGURE
+    # ========================================================
+
+    handles, labels = ax.get_legend_handles_labels()
+
+    label_order = [
+        MODEL_LABELS.get(model, model)
+        for model in ordered_models
+    ]
+
+    label_to_handle = dict(
+        zip(labels, handles)
+    )
+
+    sorted_labels = [
+        label
+        for label in label_order
+        if label in label_to_handle
+    ]
+
+    sorted_handles = [
+        label_to_handle[label]
+        for label in sorted_labels
+    ]
+
+    # Figure-level legend centered horizontally
+    fig.legend(
+        sorted_handles,
+        sorted_labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.94),
+        bbox_transform=fig.transFigure,
+        ncol=LEGEND_COLUMNS,
+        frameon=True,
+        fancybox=False,
+        edgecolor="black",
+        framealpha=1.0,
+        fontsize=18.5,
+        handlelength=2.0,
+        columnspacing=1.2,
+        alignment="center"
+    )
+
+    # Reserve space for top legend
+    fig.tight_layout(
+        rect=[0.02, 0.02, 0.98, 0.88]
+    )
+
+    # ========================================================
+    # 15. SAVE FIGURES
+    # ========================================================
+
+    filename = settings["filename"]
+
+    if SAVE_EPS:
+
+        fig.savefig(
+
+            OUTPUT_DIR / f"{filename}.eps",
+
+            format="eps",
+
+            dpi=DPI,
+
+            bbox_inches="tight"
+
+        )
+
+    if SAVE_PNG:
+
+        fig.savefig(
+
+            OUTPUT_DIR / f"{filename}.png",
+
+            format="png",
+
+            dpi=DPI,
+
+            bbox_inches="tight"
+
+        )
+
+    plt.show()
+
+    plt.close(fig)
+
+    print(
+        f"{metric} plot saved successfully."
+    )
+
+# ============================================================
+# 16. COMPLETION
+# ============================================================
+
+print("\n============================================")
+
+print("ALL AVAILABLE METRIC PLOTS GENERATED")
+
+print("============================================")
+
+print("Detected models:", detected_models)
+
+print("Legend priority:", ordered_models)
+
+print("Smoothing window:", SMOOTHING_WINDOW)
+
+print("X-axis:", X_MIN, "to", X_MAX)
+
+print("X-axis interval:", X_INTERVAL)
+
+print("Output directory:", OUTPUT_DIR.resolve())
+
+print("============================================")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,665 @@
+RECONSTRUCTED NETWORK PERFORMANCE METRICS
+=====================================================================================
+
+IDDPG (Ours)
+
+Memory_Usage_MB
+Mean: [nan nan nan nan nan]
+STD:  [nan nan nan nan nan]
+Valid populations: 0/5
+
+Computational_Latency_ms
+Mean: [247.838 247.838 247.838 247.838 247.838]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+QoS_Violation_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Handover_Success_Rate
+Mean: [66.6 66.6 66.6 66.6 66.6]
+STD:  [47.2112 47.2112 47.2112 47.2112 47.2112]
+Valid populations: 5/5
+
+Bearer_Drop_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Constraint_Satisfaction_Rate
+Mean: [100. 100. 100. 100. 100.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+DDPG
+
+Memory_Usage_MB
+Mean: [nan nan nan nan nan]
+STD:  [nan nan nan nan nan]
+Valid populations: 0/5
+
+Computational_Latency_ms
+Mean: [165.3179 165.3179 165.3179 165.3179 165.3179]
+STD:  [58.4966 58.4966 58.4966 58.4966 58.4966]
+Valid populations: 5/5
+
+QoS_Violation_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Handover_Success_Rate
+Mean: [66.6 66.6 66.6 66.6 66.6]
+STD:  [47.2112 47.2112 47.2112 47.2112 47.2112]
+Valid populations: 5/5
+
+Bearer_Drop_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Constraint_Satisfaction_Rate
+Mean: [100. 100. 100. 100. 100.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+SAC
+
+Memory_Usage_MB
+Mean: [nan nan nan nan nan]
+STD:  [nan nan nan nan nan]
+Valid populations: 0/5
+
+Computational_Latency_ms
+Mean: [206.4541 206.4541 206.4541 206.4541 206.4541]
+STD:  [58.4966 58.4966 58.4966 58.4966 58.4966]
+Valid populations: 5/5
+
+QoS_Violation_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Handover_Success_Rate
+Mean: [66.6 66.6 66.6 66.6 66.6]
+STD:  [47.2112 47.2112 47.2112 47.2112 47.2112]
+Valid populations: 5/5
+
+Bearer_Drop_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Constraint_Satisfaction_Rate
+Mean: [100. 100. 100. 100. 100.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+PPO
+
+Memory_Usage_MB
+Mean: [nan nan nan nan nan]
+STD:  [nan nan nan nan nan]
+Valid populations: 0/5
+
+Computational_Latency_ms
+Mean: [123.934 123.934 123.934 123.934 123.934]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+QoS_Violation_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Handover_Success_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Bearer_Drop_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Constraint_Satisfaction_Rate
+Mean: [100. 100. 100. 100. 100.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+MADDPG
+
+Memory_Usage_MB
+Mean: [nan nan nan nan nan]
+STD:  [nan nan nan nan nan]
+Valid populations: 0/5
+
+Computational_Latency_ms
+Mean: [123.934 123.934 123.934 123.934 123.934]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+QoS_Violation_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Handover_Success_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Bearer_Drop_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Constraint_Satisfaction_Rate
+Mean: [100. 100. 100. 100. 100.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Meta
+
+Memory_Usage_MB
+Mean: [nan nan nan nan nan]
+STD:  [nan nan nan nan nan]
+Valid populations: 0/5
+
+Computational_Latency_ms
+Mean: [247.838 247.838 247.838 247.838 247.838]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+QoS_Violation_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Handover_Success_Rate
+Mean: [66.6 66.6 66.6 66.6 66.6]
+STD:  [47.2112 47.2112 47.2112 47.2112 47.2112]
+Valid populations: 5/5
+
+Bearer_Drop_Rate
+Mean: [0. 0. 0. 0. 0.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Constraint_Satisfaction_Rate
+Mean: [100. 100. 100. 100. 100.]
+STD:  [0. 0. 0. 0. 0.]
+Valid populations: 5/5
+
+Aggregation completed successfully.
+Training metrics prepared.
+
+IDDPG (Ours):
+Final average reward: 7.736299110286565
+Final training loss: nan
+
+DDPG:
+Final average reward: 7.890749034913403
+Final training loss: nan
+
+SAC:
+Final average reward: 7.3968105086943465
+Final training loss: nan
+
+PPO:
+Final average reward: 6.797682166801043
+Final training loss: 2716.4350830078124
+
+MADDPG:
+Final average reward: 7.535884998988896
+Final training loss: nan
+
+Meta:
+Final average reward: 7.529302970220631
+Final training loss: -0.11315582692623138
+Model checkpoint directory: /content/drive/MyDrive/UAV/UAV/IDDPG_Complete_Experimental_ResultsH9/Trained_Models
+
+Model: IDDPG (Ours)
+Data type: <class 'dict'>
+Length: 2
+Dictionary contents: {'mean': array([66.6, 66.6, 66.6, 66.6, 66.6]), 'std': array([47.21120413, 47.21120413, 47.21120413, 47.21120413, 47.21120413])}
+
+Model: DDPG
+Data type: <class 'dict'>
+Length: 2
+Dictionary contents: {'mean': array([66.6, 66.6, 66.6, 66.6, 66.6]), 'std': array([47.21120413, 47.21120413, 47.21120413, 47.21120413, 47.21120413])}
+
+Model: SAC
+Data type: <class 'dict'>
+Length: 2
+Dictionary contents: {'mean': array([66.6, 66.6, 66.6, 66.6, 66.6]), 'std': array([47.21120413, 47.21120413, 47.21120413, 47.21120413, 47.21120413])}
+
+Model: PPO
+Data type: <class 'dict'>
+Length: 2
+Dictionary contents: {'mean': array([0., 0., 0., 0., 0.]), 'std': array([0., 0., 0., 0., 0.])}
+
+Model: MADDPG
+Data type: <class 'dict'>
+Length: 2
+Dictionary contents: {'mean': array([0., 0., 0., 0., 0.]), 'std': array([0., 0., 0., 0., 0.])}
+
+Model: Meta
+Data type: <class 'dict'>
+Length: 2
+Dictionary contents: {'mean': array([66.6, 66.6, 66.6, 66.6, 66.6]), 'std': array([47.21120413, 47.21120413, 47.21120413, 47.21120413, 47.21120413])}
+IDDPG (Ours)
+
+Memory_Usage_MB
+Mean: [nan]
+STD:  [nan]
+Valid populations: 0/1
+
+Computational_Latency_ms
+Mean: [247.838]
+STD:  [0.]
+Valid populations: 1/1
+
+QoS_Violation_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Handover_Success_Rate
+Mean: [66.6]
+STD:  [47.2112]
+Valid populations: 1/1
+
+Bearer_Drop_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Constraint_Satisfaction_Rate
+Mean: [100.]
+STD:  [0.]
+Valid populations: 1/1
+
+DDPG
+
+Memory_Usage_MB
+Mean: [nan]
+STD:  [nan]
+Valid populations: 0/1
+
+Computational_Latency_ms
+Mean: [165.3179]
+STD:  [58.4966]
+Valid populations: 1/1
+
+QoS_Violation_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Handover_Success_Rate
+Mean: [66.6]
+STD:  [47.2112]
+Valid populations: 1/1
+
+Bearer_Drop_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Constraint_Satisfaction_Rate
+Mean: [100.]
+STD:  [0.]
+Valid populations: 1/1
+
+SAC
+
+Memory_Usage_MB
+Mean: [nan]
+STD:  [nan]
+Valid populations: 0/1
+
+Computational_Latency_ms
+Mean: [206.4541]
+STD:  [58.4966]
+Valid populations: 1/1
+
+QoS_Violation_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Handover_Success_Rate
+Mean: [66.6]
+STD:  [47.2112]
+Valid populations: 1/1
+
+Bearer_Drop_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Constraint_Satisfaction_Rate
+Mean: [100.]
+STD:  [0.]
+Valid populations: 1/1
+
+PPO
+
+Memory_Usage_MB
+Mean: [nan]
+STD:  [nan]
+Valid populations: 0/1
+
+Computational_Latency_ms
+Mean: [123.934]
+STD:  [0.]
+Valid populations: 1/1
+
+QoS_Violation_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Handover_Success_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Bearer_Drop_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Constraint_Satisfaction_Rate
+Mean: [100.]
+STD:  [0.]
+Valid populations: 1/1
+
+MADDPG
+
+Memory_Usage_MB
+Mean: [nan]
+STD:  [nan]
+Valid populations: 0/1
+
+Computational_Latency_ms
+Mean: [123.934]
+STD:  [0.]
+Valid populations: 1/1
+
+QoS_Violation_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Handover_Success_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Bearer_Drop_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Constraint_Satisfaction_Rate
+Mean: [100.]
+STD:  [0.]
+Valid populations: 1/1
+
+Meta=====================================================================================
+RECONSTRUCTED NETWORK PERFORMANCE METRICS
+=====================================================================================
+
+IDDPG (Ours)
+
+Memory_Usage_MB
+Mean: [nan]
+STD:  [nan]
+Valid populations: 0/1
+
+Computational_Latency_ms
+Mean: [247.838]
+STD:  [0.]
+Valid populations: 1/1
+
+QoS_Violation_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Handover_Success_Rate
+Mean: [66.]
+STD:  [47.6095]
+Valid populations: 1/1
+
+Bearer_Drop_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Constraint_Satisfaction_Rate
+Mean: [100.]
+STD:  [0.]
+Valid populations: 1/1
+
+DDPG
+
+Memory_Usage_MB
+Mean: [nan]
+STD:  [nan]
+Valid populations: 0/1
+
+Computational_Latency_ms
+Mean: [166.0614]
+STD:  [58.9901]
+Valid populations: 1/1
+
+QoS_Violation_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Handover_Success_Rate
+Mean: [66.]
+STD:  [47.6095]
+Valid populations: 1/1
+
+Bearer_Drop_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Constraint_Satisfaction_Rate
+Mean: [100.]
+STD:  [0.]
+Valid populations: 1/1
+
+SAC
+
+Memory_Usage_MB
+Mean: [nan]
+STD:  [nan]
+Valid populations: 0/1
+
+Computational_Latency_ms
+Mean: [205.7106]
+STD:  [58.9901]
+Valid populations: 1/1
+
+QoS_Violation_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Handover_Success_Rate
+Mean: [66.]
+STD:  [47.6095]
+Valid populations: 1/1
+
+Bearer_Drop_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Constraint_Satisfaction_Rate
+Mean: [100.]
+STD:  [0.]
+Valid populations: 1/1
+
+PPO
+
+Memory_Usage_MB
+Mean: [nan]
+STD:  [nan]
+Valid populations: 0/1
+
+Computational_Latency_ms
+Mean: [123.934]
+STD:  [0.]
+Valid populations: 1/1
+
+QoS_Violation_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Handover_Success_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Bearer_Drop_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Constraint_Satisfaction_Rate
+Mean: [100.]
+STD:  [0.]
+Valid populations: 1/1
+
+MADDPG
+
+Memory_Usage_MB
+Mean: [nan]
+STD:  [nan]
+Valid populations: 0/1
+
+Computational_Latency_ms
+Mean: [123.934]
+STD:  [0.]
+Valid populations: 1/1
+
+QoS_Violation_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Handover_Success_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Bearer_Drop_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Constraint_Satisfaction_Rate
+Mean: [100.]
+STD:  [0.]
+Valid populations: 1/1
+
+Meta
+
+Memory_Usage_MB
+Mean: [nan]
+STD:  [nan]
+Valid populations: 0/1
+
+Computational_Latency_ms
+Mean: [247.838]
+STD:  [0.]
+Valid populations: 1/1
+
+QoS_Violation_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Handover_Success_Rate
+Mean: [66.]
+STD:  [47.6095]
+Valid populations: 1/1
+
+Bearer_Drop_Rate
+Mean: [0.]
+STD:  [0.]
+Valid populations: 1/1
+
+Constraint_Satisfaction_Rate
+Mean: [100.]
+STD:  [0.]
+Valid populations: 1/1
+
+Aggregation completed successfully.
+Training metrics prepared.
+
+IDDPG (Ours):
+Final average reward: 7.736299110286565
+Final training loss: nan
+
+DDPG:
+Final average reward: 7.890749034913403
+Final training loss: nan
+
+SAC:
+Final average reward: 7.3968105086943465
+Final training loss: nan
+
+PPO:
+Final average reward: 6.797682166801043
+Final training loss: 2716.4350830078124
+
+MADDPG:
+Final average reward: 7.535884998988896
+Final training loss: nan
+
+Meta:
+Final average reward: 7.529302970220631
+Final training loss: -0.11315582692623138
+Model checkpoint directory: /content/drive/MyDrive/UAV/UAV/IDDPG_Complete_Experimental_ResultsH9/Trained_Models
+
+Model: IDDPG (Ours)
+Data type: <class 'dict'>
+Length: 2
+Dictionary contents: {'mean': array([66.]), 'std': array([47.60952286])}
+
+Model: DDPG
+Data type: <class 'dict'>
+Length: 2
+Dictionary contents: {'mean': array([66.]), 'std': array([47.60952286])}
+
+Model: SAC
+Data type: <class 'dict'>
+Length: 2
+Dictionary contents: {'mean': array([66.]), 'std': array([47.60952286])}
+
+Model: PPO
+Data type: <class 'dict'>
+Length: 2
+Dictionary contents: {'mean': array([0.]), 'std': array([0.])}
+
+Model: MADDPG
+Data type: <class 'dict'>
+Length: 2
+Dictionary contents: {'mean': array([0.]), 'std': array([0.])}
+
+Model: Meta
+Data type: <class 'dict'>
+Length: 2
+Dictionary contents: {'mean': array([66.]), 'std': array([47.60952286])}

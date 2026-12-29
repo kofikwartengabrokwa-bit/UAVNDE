@@ -1,0 +1,756 @@
+
+import re
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+TXT_FILE = Path(
+    r"E:\Abrokwa\PycharmProjects\pythonProject1\pythonProject"
+) / "Dataset for convergence test with baselines5.txt"
+
+OUTPUT_DIR = Path(__file__).resolve().parent / "plots"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+MODELS = ["SACFL", "SACDAFL"]
+# ============================================================
+# CONFIGURATION: ALL THREE LOSS METRICS
+# ============================================================
+
+METRICS = ["Q1", "Q2", "Actor"]
+
+METRIC_LABELS = {
+    "Q1": "Q1 Loss",
+    "Q2": "Q2 Loss",
+    "Actor": "Loss"
+}
+
+MODEL_LABELS = {
+    "SACFL": "Vanilla",
+    "SACDAFL": "SAC-Fedprox"
+}
+
+COLORS = {
+    "SACFL": "blue",
+    "SACDAFL": "red"
+}
+
+
+# ============================================================
+# CHECK FILE
+# ============================================================
+
+if not TXT_FILE.exists():
+    raise FileNotFoundError(
+        f"\nDataset not found:\n{TXT_FILE}"
+    )
+
+print("\n" + "=" * 75)
+print("INPUT FILE")
+print("=" * 75)
+print(TXT_FILE)
+
+
+# ============================================================
+# READ FILE
+# ============================================================
+
+text = TXT_FILE.read_text(
+    encoding="utf-8",
+    errors="ignore"
+)
+
+
+# ============================================================
+# STORAGE
+# ============================================================
+
+data = {
+    model: {
+        "Round": [],
+        "Q1": [],
+        "Q2": [],
+        "Actor": []
+    }
+    for model in MODELS
+}
+
+
+# ============================================================
+# REGULAR EXPRESSIONS
+# ============================================================
+
+model_pattern = re.compile(
+    r"Running\s+with\s+(SACFL|SACDAFL)\s+Aggregator",
+    re.IGNORECASE
+)
+
+round_pattern = re.compile(
+    r"Round\s+(\d+)\s*/\s*(\d+)",
+    re.IGNORECASE
+)
+
+number_pattern = r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"
+
+q1_pattern = re.compile(
+    rf"Q1\s*=\s*{number_pattern}",
+    re.IGNORECASE
+)
+
+q2_pattern = re.compile(
+    rf"Q2\s*=\s*{number_pattern}",
+    re.IGNORECASE
+)
+
+actor_pattern = re.compile(
+    rf"Actor\s*=\s*{number_pattern}",
+    re.IGNORECASE
+)
+
+
+# ============================================================
+# PARSE FILE
+# ============================================================
+
+current_model = None
+current_round = None
+
+for line in text.splitlines():
+
+    stripped = line.strip()
+
+    # Detect model
+    model_match = model_pattern.search(stripped)
+
+    if model_match:
+
+        current_model = model_match.group(1).upper()
+        current_round = None
+
+        print(f"\nDetected model: {current_model}")
+        continue
+
+    if current_model not in MODELS:
+        continue
+
+    # Detect round
+    round_match = round_pattern.search(stripped)
+
+    if round_match:
+
+        current_round = int(round_match.group(1))
+        continue
+
+    # Detect metrics
+    q1_match = q1_pattern.search(stripped)
+    q2_match = q2_pattern.search(stripped)
+    actor_match = actor_pattern.search(stripped)
+
+    if (
+        current_round is not None
+        and q1_match
+        and q2_match
+        and actor_match
+    ):
+
+        data[current_model]["Round"].append(current_round)
+
+        data[current_model]["Q1"].append(
+            float(q1_match.group(1))
+        )
+
+        data[current_model]["Q2"].append(
+            float(q2_match.group(1))
+        )
+
+        data[current_model]["Actor"].append(
+            float(actor_match.group(1))
+        )
+
+        current_round = None
+
+
+# ============================================================
+# CREATE DATAFRAMES
+# ============================================================
+
+dfs = {}
+
+for model in MODELS:
+
+    dfs[model] = pd.DataFrame(data[model])
+
+    if not dfs[model].empty:
+
+        dfs[model] = (
+            dfs[model]
+            .drop_duplicates(subset="Round")
+            .sort_values("Round")
+            .reset_index(drop=True)
+        )
+
+
+# ============================================================
+# PARSING SUMMARY
+# ============================================================
+
+for model in MODELS:
+
+    print("\n" + "=" * 75)
+    print(
+        f"{MODEL_LABELS[model]}: "
+        f"{len(dfs[model])} rounds detected"
+    )
+    print("=" * 75)
+
+    if dfs[model].empty:
+
+        print(f"WARNING: No data found for {model}")
+
+    else:
+
+        print(
+            f"Rounds: {dfs[model]['Round'].iloc[0]} "
+            f"to {dfs[model]['Round'].iloc[-1]}"
+        )
+
+        for metric in METRICS:
+
+            print(
+                f"{metric}: "
+                f"{dfs[model][metric].iloc[0]:.6f} "
+                f"to "
+                f"{dfs[model][metric].iloc[-1]:.6f}"
+            )
+
+
+# ============================================================
+# VALIDATE
+# ============================================================
+
+for model in MODELS:
+
+    if dfs[model].empty:
+
+        raise ValueError(
+            f"No training data detected for {model}."
+        )
+
+
+# ============================================================
+# SELECT FIRST 100 COMMON TRAINING ROUNDS
+# ============================================================
+
+common_rounds = sorted(
+    set(dfs["SACFL"]["Round"])
+    &
+    set(dfs["SACDAFL"]["Round"])
+)
+
+if len(common_rounds) == 0:
+    raise ValueError(
+        "SACFL and SACDAFL have no common training rounds."
+    )
+
+# Select first 100 common rounds
+common_rounds = common_rounds[:300]
+
+print("\n" + "=" * 75)
+print("FIRST 100 COMMON TRAINING ROUNDS")
+print("=" * 75)
+
+print(f"Number of selected rounds: {len(common_rounds)}")
+print(f"First round: {common_rounds[0]}")
+print(f"Last round: {common_rounds[-1]}")
+
+
+# ============================================================
+# ALIGN DATA USING FIRST 100 COMMON ROUNDS
+# ============================================================
+
+aligned = {}
+
+for model in MODELS:
+
+    aligned[model] = (
+        dfs[model]
+        .set_index("Round")
+        .loc[common_rounds]
+    )
+
+# ============================================================
+# ALIGN DATA
+# ============================================================
+
+aligned = {}
+
+for model in MODELS:
+
+    aligned[model] = (
+        dfs[model]
+        .set_index("Round")
+        .loc[common_rounds]
+    )
+
+
+# ============================================================
+# CALCULATE MEAN, STANDARD DEVIATION AND IMPROVEMENT
+# ============================================================
+
+statistics = []
+
+for metric in METRICS:
+
+    vanilla_values = aligned["SACFL"][metric].to_numpy(
+        dtype=float
+    )
+
+    fedprox_values = aligned["SACDAFL"][metric].to_numpy(
+        dtype=float
+    )
+
+    # --------------------------------------------------------
+    # Vanilla statistics
+    # --------------------------------------------------------
+
+    vanilla_mean = np.mean(vanilla_values)
+
+    vanilla_std = np.std(
+        vanilla_values,
+        ddof=1
+    ) if len(vanilla_values) > 1 else 0.0
+
+    # --------------------------------------------------------
+    # SAC-Fedprox statistics
+    # --------------------------------------------------------
+
+    fedprox_mean = np.mean(fedprox_values)
+
+    fedprox_std = np.std(
+        fedprox_values,
+        ddof=1
+    ) if len(fedprox_values) > 1 else 0.0
+
+    # --------------------------------------------------------
+    # Relative improvement
+    # Lower loss is better
+    # --------------------------------------------------------
+
+    if not np.isclose(vanilla_mean, 0.0):
+
+        improvement = (
+            (vanilla_mean - fedprox_mean)
+            / abs(vanilla_mean)
+        ) * 100.0
+
+    else:
+
+        improvement = np.nan
+
+    statistics.append({
+
+        "Metric": metric,
+
+        "Vanilla_Mean": vanilla_mean,
+        "Vanilla_SD": vanilla_std,
+
+        "SAC_Fedprox_Mean": fedprox_mean,
+        "SAC_Fedprox_SD": fedprox_std,
+
+        "Relative_Improvement_Percent": improvement
+
+    })
+
+
+# ============================================================
+# STATISTICS DATAFRAME
+# ============================================================
+
+stats_df = pd.DataFrame(statistics)
+
+
+# ============================================================
+# PRINT STATISTICAL RESULTS
+# ============================================================
+
+print("\n" + "=" * 90)
+print("MEAN, STANDARD DEVIATION AND RELATIVE IMPROVEMENT")
+print("=" * 90)
+
+for _, row in stats_df.iterrows():
+
+    print(f"\nMetric: {row['Metric']}")
+
+    print(
+        f"Vanilla: "
+        f"Mean = {row['Vanilla_Mean']:.6f}, "
+        f"SD = {row['Vanilla_SD']:.6f}"
+    )
+
+    print(
+        f"SAC-Fedprox: "
+        f"Mean = {row['SAC_Fedprox_Mean']:.6f}, "
+        f"SD = {row['SAC_Fedprox_SD']:.6f}"
+    )
+
+    if np.isfinite(row["Relative_Improvement_Percent"]):
+
+        print(
+            f"Relative improvement = "
+            f"{row['Relative_Improvement_Percent']:.2f}%"
+        )
+
+    else:
+
+        print("Relative improvement = Undefined")
+
+
+# ============================================================
+# SAVE STATISTICS
+# ============================================================
+
+stats_file = (
+    OUTPUT_DIR /
+    "Vanilla_vs_SAC_Fedprox_statistics.csv"
+)
+
+stats_df.to_csv(
+    stats_file,
+    index=False
+)
+
+
+# ============================================================
+# SAVE COMPARISON DATA
+# ============================================================
+
+comparison_data = {"Round": common_rounds}
+
+for metric in METRICS:
+
+    comparison_data[f"Vanilla_{metric}"] = (
+        aligned["SACFL"][metric].to_numpy()
+    )
+
+    comparison_data[f"SAC_Fedprox_{metric}"] = (
+        aligned["SACDAFL"][metric].to_numpy()
+    )
+
+comparison_df = pd.DataFrame(comparison_data)
+
+comparison_file = (
+    OUTPUT_DIR /
+    "Vanilla_vs_SAC_Fedprox_comparison.csv"
+)
+
+comparison_df.to_csv(
+    comparison_file,
+    index=False
+)
+
+
+# ============================================================
+# PLOT FUNCTION
+# ============================================================
+
+def plot_metric(metric):
+
+    rounds = np.array(common_rounds)
+
+    vanilla_values = (
+        aligned["SACFL"][metric].to_numpy(dtype=float)
+    )
+
+    fedprox_values = (
+        aligned["SACDAFL"][metric].to_numpy(dtype=float)
+    )
+
+    # Retrieve the already calculated statistics
+    row = stats_df.loc[
+        stats_df["Metric"] == metric
+    ].iloc[0]
+
+    vanilla_mean = row["Vanilla_Mean"]
+    vanilla_std = row["Vanilla_SD"]
+
+    fedprox_mean = row["SAC_Fedprox_Mean"]
+    fedprox_std = row["SAC_Fedprox_SD"]
+
+    improvement = row["Relative_Improvement_Percent"]
+
+    # ========================================================
+    # CREATE FIGURE
+    # ========================================================
+
+    fig, ax = plt.subplots(figsize=(11, 7))
+
+    # ========================================================
+    # VANILLA
+    # ========================================================
+
+    ax.plot(
+        rounds,
+        vanilla_values,
+        color=COLORS["SACFL"],
+        marker="o",
+        markersize=5,
+        linewidth=2.3,
+        label="Vanilla"
+    )
+
+    # Vanilla mean
+    ax.axhline(
+        y=vanilla_mean,
+        color=COLORS["SACFL"],
+        linestyle="--",
+        linewidth=1.8,
+        alpha=0.9,
+        label="Vanilla mean"
+    )
+
+    # ========================================================
+    # SAC-FEDPROX
+    # ========================================================
+
+    ax.plot(
+        rounds,
+        fedprox_values,
+        color=COLORS["SACDAFL"],
+        marker="s",
+        markersize=5,
+        linewidth=2.3,
+        label="SAC-Fedprox"
+    )
+
+    # SAC-Fedprox mean
+    ax.axhline(
+        y=fedprox_mean,
+        color=COLORS["SACDAFL"],
+        linestyle="--",
+        linewidth=1.8,
+        alpha=0.9,
+        label="SAC-Fedprox mean"
+    )
+
+    # ========================================================
+    # STATISTICAL ANNOTATIONS INSIDE GRAPH
+    # ========================================================
+
+    if np.isfinite(improvement):
+
+        improvement_text = (
+            f"Relative improvement: {improvement:.2f}%"
+        )
+
+    else:
+
+        improvement_text = (
+            "Relative improvement: Undefined"
+        )
+
+    annotation = (
+        f"Vanilla:\n"
+        f"Mean = {vanilla_mean:.6f}\n"
+        f"SD = {vanilla_std:.6f}\n"
+
+        f"SAC-Fedprox:\n"
+        f"Mean = {fedprox_mean:.6f}\n"
+        f"SD = {fedprox_std:.6f}\n"
+
+        f"{improvement_text}"
+    )
+
+    ax.text(
+        0.495,
+        0.95,
+        annotation,
+        transform=ax.transAxes,
+        fontsize=15,
+        fontname="Times New Roman",
+        verticalalignment="top",
+        horizontalalignment="right",
+        linespacing=1.35,
+        bbox=dict(
+            boxstyle="round,pad=0.45",
+            facecolor="white",
+            edgecolor="black",
+            linewidth=0.9,
+            alpha=0.95
+        )
+    )
+
+    # ========================================================
+    # AXIS LABELS
+    # ========================================================
+
+    ax.set_xlabel(
+        "Round",
+        fontsize=20,
+        fontname="Times New Roman"
+    )
+    ax.set_ylabel(
+        METRIC_LABELS[metric],
+        fontsize=20,
+        fontname="Times New Roman"
+    )
+    #ax.set_ylabel(
+        #f"{metric} Loss",
+        #fontsize=20,
+        #fontname="Times New Roman"
+    #)
+
+    # ========================================================
+    # TICKS
+    # ========================================================
+
+    ax.tick_params(
+        axis="both",
+        labelsize=17,
+        width=1.5
+    )
+
+    for label in ax.get_xticklabels():
+        label.set_fontname("Times New Roman")
+
+    for label in ax.get_yticklabels():
+        label.set_fontname("Times New Roman")
+
+    # ========================================================
+    # LEGEND
+    # ========================================================
+
+    ax.legend(
+        fontsize=17,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 1.13),
+        ncol=4,
+        frameon=False
+    )
+
+    # ========================================================
+    # IEEE-STYLE AXES
+    # ========================================================
+
+    ax.spines["top"].set_visible(True)
+    ax.spines["right"].set_visible(True)
+
+    for spine in ax.spines.values():
+        spine.set_linewidth(1.5)
+
+    ax.grid(False)
+
+    ax.set_xlim(left=0)
+
+    # ========================================================
+    # OUTPUT FILENAMES
+    # ========================================================
+
+    png_file = (
+        OUTPUT_DIR /
+        f"Vanilla_vs_SAC_Fedprox_{metric.lower()}.png"
+    )
+
+    eps_file = (
+        OUTPUT_DIR /
+        f"Vanilla_vs_SAC_Fedprox_{metric.lower()}.eps"
+    )
+
+    # ========================================================
+    # SAVE PNG
+    # ========================================================
+
+    fig.savefig(
+        png_file,
+        dpi=600,
+        bbox_inches="tight",
+        format="png"
+    )
+
+    # ========================================================
+    # SAVE EPS
+    # ========================================================
+
+    fig.savefig(
+        eps_file,
+        dpi=600,
+        bbox_inches="tight",
+        format="eps"
+    )
+
+    # ========================================================
+    # DISPLAY GRAPH
+    # ========================================================
+
+    print(f"\nDisplaying: {metric}")
+
+    # ============================================================
+    # GENERATE Q1, Q2 AND ACTOR LOSS GRAPHS
+    # ============================================================
+
+    #for metric in ["Q1", "Q2", "Actor"]:
+        #plot_metric(metric)
+
+    plt.show()
+
+    plt.close(fig)
+
+    print(f"Completed: {metric}")
+
+    print(
+        f"Vanilla: Mean = {vanilla_mean:.6f}, "
+        f"SD = {vanilla_std:.6f}"
+    )
+
+    print(
+        f"SAC-Fedprox: Mean = {fedprox_mean:.6f}, "
+        f"SD = {fedprox_std:.6f}"
+    )
+
+    print(
+        f"Improvement = {improvement:.4f}%"
+    )
+
+
+# ============================================================
+# GENERATE GRAPHS
+# ============================================================
+
+for metric in METRICS:
+
+    plot_metric(metric)
+
+
+# ============================================================
+# FINAL SUMMARY
+# ============================================================
+
+print("\n" + "=" * 90)
+print("VANILLA VS SAC-FEDPROX ANALYSIS COMPLETED")
+print("=" * 90)
+
+print(f"\nOutput directory:\n{OUTPUT_DIR}")
+
+print("\nGenerated graphs:")
+
+for metric in METRICS:
+
+    print(
+        f"Vanilla_vs_SAC_Fedprox_{metric.lower()}.png"
+    )
+
+    print(
+        f"Vanilla_vs_SAC_Fedprox_{metric.lower()}.eps"
+    )
+
+print("\nGenerated CSV files:")
+
+print(stats_file.name)
+print(comparison_file.name)
+
+print("\n" + "=" * 90)

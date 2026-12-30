@@ -1,0 +1,325 @@
+
+import re
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# ============================================================
+# FILE PATH
+# ============================================================
+
+FILE_PATH = r"E:/Abrokwa/PycharmProjects/pythonProject1/LSTMFOR UAV HANDOVER STATSv1.txt"
+
+OUTPUT_DIR = os.path.join(
+    os.path.dirname(FILE_PATH),
+    "LSTM_Learning_Rate_Plots"
+)
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# ============================================================
+# READ FILE
+# ============================================================
+
+with open(FILE_PATH, "r", encoding="utf-8") as file:
+    content = file.read()
+
+# ============================================================
+# DETECT LEARNING RATES AND EXTRACT EPOCH STATISTICS
+# ============================================================
+
+pattern = re.compile(
+    r"=====+\s*LSTM Training LR\s*=\s*([0-9.eE+-]+)\s*=====+"
+    r"(.*?)(?=====+\s*LSTM Training LR\s*=|$)",
+    re.DOTALL
+)
+
+epoch_pattern = re.compile(
+    r"Epoch\s+(\d+)\s*\|\s*"
+    r"Train Loss:\s*([0-9.eE+-]+),\s*Acc:\s*([0-9.eE+-]+)\s*\|\s*"
+    r"Val Loss:\s*([0-9.eE+-]+),\s*Acc:\s*([0-9.eE+-]+)\s*\|\s*"
+    r"Test Loss:\s*([0-9.eE+-]+),\s*Acc:\s*([0-9.eE+-]+)"
+)
+
+results = {}
+
+for match in pattern.finditer(content):
+
+    learning_rate = float(match.group(1))
+    section = match.group(2)
+
+    records = []
+
+    for epoch_match in epoch_pattern.finditer(section):
+
+        records.append({
+            "Epoch": int(epoch_match.group(1)),
+            "Train_Loss": float(epoch_match.group(2)),
+            "Train_Accuracy": float(epoch_match.group(3)),
+            "Val_Loss": float(epoch_match.group(4)),
+            "Val_Accuracy": float(epoch_match.group(5)),
+            "Test_Loss": float(epoch_match.group(6)),
+            "Test_Accuracy": float(epoch_match.group(7))
+        })
+
+    if records:
+        results[learning_rate] = pd.DataFrame(records)
+
+# ============================================================
+# RETAIN FIRST 200 EPOCHS
+# ============================================================
+
+for lr in results:
+
+    results[lr] = (
+        results[lr]
+        .sort_values("Epoch")
+        .head(1000)
+        .reset_index(drop=True)
+    )
+
+# ============================================================
+# CHECK EXTRACTION
+# ============================================================
+
+if not results:
+    raise ValueError(
+        "No learning-rate statistics were detected. "
+        "Check the file path and TXT formatting."
+    )
+
+learning_rates = sorted(results.keys())
+
+print("\nDetected learning rates:")
+
+for lr in learning_rates:
+    print(
+        f"LR = {lr:g} | "
+        f"Epochs extracted = {len(results[lr])}"
+    )
+
+# ============================================================
+# PLOT CONFIGURATION
+# ============================================================
+
+plt.rcParams.update({
+    "font.family": "Times New Roman",
+    "font.size": 22,
+    "axes.labelsize": 22,
+    "xtick.labelsize": 22,
+    "ytick.labelsize": 22,
+    "legend.fontsize": 23,
+    "axes.linewidth": 1.2,
+})
+
+# ============================================================
+# ASSIGN A DIFFERENT COLOUR TO EVERY CURVE
+# ============================================================
+
+columns = {
+    "Train": {
+        "Loss": "Train_Loss",
+        "Accuracy": "Train_Accuracy"
+    },
+
+    "Val": {
+        "Loss": "Val_Loss",
+        "Accuracy": "Val_Accuracy"
+    },
+
+    "Test": {
+        "Loss": "Test_Loss",
+        "Accuracy": "Test_Accuracy"
+    }
+}
+
+# Total number of individual curves
+total_curves = len(learning_rates) * len(columns)
+
+# Generate distinct colours for all curves
+cmap = plt.cm.gist_rainbow
+
+colors = cmap(
+    np.linspace(0.02, 0.98, total_curves)
+)
+
+# Assign a separate colour to each LR and dataset split
+curve_colors = {}
+
+color_index = 0
+
+for lr in learning_rates:
+
+    for split in columns:
+
+        curve_colors[(lr, split)] = colors[color_index]
+
+        color_index += 1
+
+# ============================================================
+# FUNCTION TO PLOT LOSS AND ACCURACY
+# ============================================================
+
+def plot_metric(metric_type):
+
+    fig, ax = plt.subplots(figsize=(14, 6))
+
+    if metric_type == "Loss":
+
+        ylabel = "MSE Loss"
+        filename = "LSTM_Learning_Rates_Loss"
+
+    else:
+
+        ylabel = "Accuracy"
+        filename = "LSTM_Learning_Rates_Accuracy"
+
+    # ========================================================
+    # PLOT EVERY CURVE WITH A UNIQUE COLOUR
+    # ========================================================
+
+    for lr in learning_rates:
+
+        df = results[lr]
+
+        for split in columns:
+
+            column = columns[split][metric_type]
+
+            # Unique colour for this particular curve
+            color = curve_colors[(lr, split)]
+
+            ax.plot(
+                df["Epoch"],
+                df[column],
+                color=color,
+                linestyle="-",
+                linewidth=1.6,
+                marker=None,
+                label=f"{split} lr={lr:g}"
+            )
+
+    # ========================================================
+    # AXIS CONFIGURATION
+    # ========================================================
+
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel(ylabel)
+    ax.set_yscale("log")
+
+    ax.grid(
+        True,
+        linestyle="--",
+        linewidth=0.6,
+        alpha=0.5
+    )
+
+    ax.set_xlim(left=0)
+
+    if metric_type == "Accuracy":
+        ax.set_ylim(0, 1.0)
+    else:
+        ax.set_ylim(bottom=10**-3.74)
+        #ax.set_ylim(bottom=0)
+
+    # ========================================================
+    # BOXED AXES Figure_1_LSTM_Loss
+    # ========================================================
+
+    for spine in ax.spines.values():
+
+        spine.set_visible(True)
+        spine.set_linewidth(1.2)
+
+    # ========================================================
+    # SINGLE LEGEND INSIDE THE PLOT
+    # ========================================================
+
+    ax.legend(
+        loc="best",
+        ncol=3,
+        frameon=True,
+        fancybox=False,
+        framealpha=0.95,
+        edgecolor="black",
+        handlelength=2.0,
+        columnspacing=1.2,
+        labelspacing=0.5
+    )
+
+    # ========================================================
+    # SAVE FIGURES
+    # ========================================================
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(OUTPUT_DIR, filename + ".png"),
+        dpi=600,
+        bbox_inches="tight"
+    )
+
+    plt.savefig(
+        os.path.join(OUTPUT_DIR, filename + ".eps"),
+        format="eps",
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+
+# ============================================================
+# GENERATE TWO SEPARATE FIGURES
+# ============================================================
+
+plot_metric("Loss")
+
+plot_metric("Accuracy")
+
+# ============================================================
+# SAVE EXTRACTED STATISTICS TO CSV
+# ============================================================
+
+all_data = []
+
+for lr, df in results.items():
+
+    temp = df.copy()
+
+    temp.insert(0, "Learning_Rate", lr)
+
+    all_data.append(temp)
+
+combined_df = pd.concat(
+    all_data,
+    ignore_index=True
+)
+
+csv_path = os.path.join(
+    OUTPUT_DIR,
+    "LSTM_All_Learning_Rates_Statistics.csv"
+)
+
+combined_df.to_csv(
+    csv_path,
+    index=False
+)
+
+# ============================================================
+# COMPLETION SUMMARY
+# ============================================================
+
+print("\n" + "=" * 65)
+print("PLOTTING COMPLETED")
+print("=" * 65)
+
+print(f"Detected learning rates: {len(learning_rates)}")
+print(f"Total individual curves: {total_curves}")
+print(f"Output directory: {OUTPUT_DIR}")
+print(f"CSV statistics: {csv_path}")
+
+print("\nSaved figures:")
+print("1. LSTM_Learning_Rates_Loss.png / .eps")
+print("2. LSTM_Learning_Rates_Accuracy.png / .eps")
